@@ -1,0 +1,551 @@
+"""多模态提取：拍成绩表/试卷照片 → 视觉模型 → 结构化 JSON。
+
+只做「提取」，不做「入库」。提取结果原样返回，由上层/前端走「确认/修改」页，
+用户确认后才落库——识别错误不会直接变成有效数据。
+
+两种后端（config.VISION_BACKEND 切换）：
+  api    = 通用 OpenAI 兼容云端视觉 API（线上）：VISION_API_BASE / KEY / MODEL
+  ollama = 本机 Ollama 视觉模型（本地开发）：OLLAMA_URL + OLLAMA_VISION_MODEL
+未配置密钥时直接抛明确错误，绝不静默失败。
+
+两类提取：
+  extract_scores(图片)     -> 成绩表：考试名、科目、分数、满分、名次、排名口径
+  extract_mistakes(图片)   -> 试卷：题号、题目原文、学生答案、错因归类、知识点
+
+返回统一结构：{"ok": bool, "items": [...], "raw": "<模型原始文本>", "error": str}
+"""
+import base64
+import json
+import re
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import config
+
+
+_MIME = {
+    "jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png",
+    "webp": "image/webp", "bmp": "image/bmp",
+}
+
+
+def _encode_image(path: str) -> tuple[str, str]:
+    """读图片文件，返回 (纯 base64, mime)。
+    Ollama 要纯 base64；云端 OpenAI 兼容接口要 data URL，由调用方拼。"""
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"图片不存在：{p}")
+    mime = _MIME.get(p.suffix.lower().lstrip("."), "image/jpeg")
+    return base64.b64encode(p.read_bytes()).decode("ascii"), mime
+
+
+def _image_size(path: str) -> tuple[int, int] | None:
+    """只读文件头拿宽高，不依赖 Pillow（线上 venv 没装）。
+
+    支持 PNG / JPEG / GIF / WEBP；认不出就返回 None（调用方跳过尺寸校验，
+    绝不因为读不出尺寸就拒绝识别）。
+    """
+    try:
+        p = Path(path)
+        head = p.open("rb").read(2 * 1024 * 1024)   # SOF/IHDR 都在前 2MB 内
+    except Exception:
+        return None
+    try:
+        if head[:8] == b"\x89PNG\r\n\x1a\n" and len(head) >= 24:
+            return (int.from_bytes(head[16:20], "big"),
+                    int.from_bytes(head[20:24], "big"))
+        if head[:6] in (b"GIF87a", b"GIF89a") and len(head) >= 10:
+            return (int.from_bytes(head[6:8], "little"),
+                    int.from_bytes(head[8:10], "little"))
+        if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+            chunk = head[12:16]
+            if chunk == b"VP8X" and len(head) >= 30:
+                return (int.from_bytes(head[24:27], "little") + 1,
+                        int.from_bytes(head[27:30], "little") + 1)
+            if chunk == b"VP8L" and len(head) >= 25:
+                b = int.from_bytes(head[21:25], "little")
+                return ((b & 0x3FFF) + 1, ((b >> 14) & 0x3FFF) + 1)
+            if chunk == b"VP8 " and len(head) >= 30 and head[23:26] == b"\x9d\x01\x2a":
+                return (int.from_bytes(head[26:28], "little") & 0x3FFF,
+                        int.from_bytes(head[28:30], "little") & 0x3FFF)
+            return None
+        if head[:2] == b"\xff\xd8":                  # JPEG：扫到 SOFn 段
+            i, n = 2, len(head)
+            while i + 9 < n:
+                if head[i] != 0xFF:
+                    i += 1
+                    continue
+                m = head[i + 1]
+                if m in (0xD8, 0x01) or 0xD0 <= m <= 0xD7:
+                    i += 2
+                    continue
+                seg_len = int.from_bytes(head[i + 2:i + 4], "big")
+                if m in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                         0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                    return (int.from_bytes(head[i + 7:i + 9], "big"),
+                            int.from_bytes(head[i + 5:i + 7], "big"))
+                if seg_len < 2:
+                    return None
+                i += 2 + seg_len
+    except Exception:
+        return None
+    return None
+
+
+def _shape_hint(size: tuple[int, int] | None, what: str = "试卷",
+                tip: str = "题目和手写答案都要在画面里") -> str | None:
+    """明显不是「一整页照片」时给出人话原因，省一次 API 调用也让用户知道错在哪。
+
+    只拦两种极端：尺寸过小；以及细长横条（网页截图/只截到一行）。
+    正常照片（横拍、竖拍、方图）一律放行，宽高比阈值留得很宽。
+    """
+    if not size:
+        return None
+    w, h = size
+    if not w or not h:
+        return None
+    tag = f"{w}×{h}"
+    if max(w, h) < 400 or min(w, h) < 150:
+        return f"这张图只有 {tag}，太小了、看不清字。请上传原图，或把画面拍满再试。"
+    if h < w * 0.3:
+        return (f"这张图是 {tag} 的窄条（高不到宽的三分之一），看起来是网页/表格截图，"
+                f"不是{what}。请重新拍一张完整的{what}，{tip}。")
+    return None
+
+
+def _friendly_err(e: Exception) -> str:
+    """把底层网络/超时错误翻译成家长看得懂的中文，而不是甩英文堆栈。"""
+    msg = str(e)
+    low = msg.lower()
+    if "timed out" in low or "timeout" in low:
+        return "识别超时（视觉服务响应太慢，可能网络不稳或服务繁忙），请稍后重试"
+    if "connection" in low or "refused" in low or "resolve" in low or "name or service" in low:
+        return "无法连接视觉服务，请检查服务器网络后重试"
+    if "unauthorized" in low or "401" in msg:
+        return "视觉服务密钥无效或已过期，请联系管理员"
+    if "http" in low and any(c in msg for c in ("403", "404", "429", "500", "502", "503")):
+        return f"视觉服务异常（{msg[:120]}）"
+    return str(e)
+
+
+def _call_vision_with_retry(prompt: str, img: str, mime: str, retries: int = 1):
+    """调用视觉模型并解析 JSON；首次解析失败时，用修复指令重试一次。
+
+    视觉模型对同一张图输出不稳定（有时严格 JSON、有时带瑕疵或纯文本），
+    这里做一次「修复重试」，显著降低「无法解析」的偶发失败。
+    返回 (parsed_or_None, raw_text)。raw_text 始终是最后一次的原始输出。
+    """
+    raw = _call_vision(prompt, img, mime)
+    parsed = _parse_json_fence(raw)
+    if parsed is not None or retries <= 0:
+        return parsed, raw
+    # 重试：明确要求把上一次输出改写成严格 JSON。同时允许更大的 max_tokens，
+    # 防止上一轮因为「输出太长被截断」导致 JSON 不完整（截断不是格式问题，改写法救不回来）。
+    fix_prompt = (prompt + "\n\n你上一次的输出不是合法 JSON，无法解析。"
+                  "请只输出一个合法 JSON（字符串内不要换行、不要尾逗号、用英文双引号），"
+                  "不要任何解释、不要代码块标记、不要引号外的文字。"
+                  "如果内容太长，宁可先列前几道题、保证 JSON 完整闭合，也不要写一半被截断。")
+    try:
+        raw = _call_vision(fix_prompt, img, mime, max_tokens=4096)
+    except Exception:
+        return None, raw
+    return _parse_json_fence(raw), raw
+
+
+def _call_api(prompt: str, image_b64: str, mime: str, max_tokens: int = 4096) -> str:
+    """通用 OpenAI 兼容 /chat/completions 视觉请求。覆盖阿里云百炼、腾讯云混元、
+    以及绝大多数第三方 OpenAI 兼容端点。用 stdlib urllib，不引额外依赖。"""
+    ok, msg = config.vision_ready()
+    if not ok:
+        raise RuntimeError(msg)
+    payload = {
+        "model": config.VISION_API_MODEL,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {
+                    "url": f"data:{mime};base64,{image_b64}"}},
+                {"type": "text", "text": prompt},
+            ],
+        }],
+        "temperature": 0,
+        "max_tokens": max_tokens,
+    }
+    req = urllib.request.Request(
+        f"{config.VISION_API_BASE}/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json",
+                 "Authorization": f"Bearer {config.VISION_API_KEY}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=config.VISION_TIMEOUT) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "replace")[:300]
+        raise RuntimeError(_friendly_err(RuntimeError(f"HTTP {e.code}：{body}"))) from e
+    except Exception as e:  # URLError（超时/断连）等
+        raise RuntimeError(_friendly_err(e)) from e
+    try:
+        return data["choices"][0]["message"]["content"] or ""
+    except (KeyError, IndexError, TypeError) as e:
+        raise RuntimeError(f"视觉 API 响应格式异常：{str(data)[:300]}") from e
+
+
+def _call_ollama(prompt: str, image_b64: str, max_tokens: int = 4096) -> str:
+    """本机 Ollama /api/generate（images 要纯 base64，不带 data URL 前缀）。"""
+    payload = {
+        "model": config.OLLAMA_VISION_MODEL,
+        "prompt": prompt,
+        "images": [image_b64],
+        "stream": False,
+        "options": {"temperature": 0, "num_predict": max_tokens},
+    }
+    req = urllib.request.Request(
+        f"{config.OLLAMA_URL}/api/generate",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=config.VISION_TIMEOUT) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    return data.get("response", "")
+
+
+def _call_vision(prompt: str, image_b64: str, mime: str, max_tokens: int = 4096) -> str:
+    """按配置的后端调用视觉模型，返回模型输出文本。失败抛异常，由上层兜底。
+
+    max_tokens 默认 4096：错题长文本（题干 + 手写作答 + 解题过程）很容易超过 2048，
+    输出会被截断成不完整 JSON，这里放宽上限；不够时重试路径还会再抬到 4096。
+    """
+    if config.VISION_BACKEND == "api":
+        return _call_api(prompt, image_b64, mime, max_tokens)
+    if config.VISION_BACKEND == "ollama":
+        return _call_ollama(prompt, image_b64, max_tokens)
+    raise RuntimeError(f"未知的视觉后端：{config.VISION_BACKEND}")
+
+
+# ---------------------------------------------------------------- 文本模型（V2 解题）
+
+SOLVE_PROMPT_TMPL = """你是一位耐心的辅导老师。下面是学生的一道错题，请给出【正确答案】和【解题过程】。
+
+【题目】
+{question}
+
+【学生当时写的答案】
+{student_answer}
+
+【考察知识点】
+{knowledge_point}
+
+请严格按下面格式输出（第一行必须是「正确答案：」，紧接着是「###解题过程###」，不要任何多余的话）：
+
+正确答案：（这里写最终答案，一行，简洁准确）
+
+###解题过程###
+（分步推导，每步一行，用①②③…编号；数学/物理/化学题要写出关键公式和代入过程；文科题简要说明要点）
+
+要求：
+- 「正确答案：」这四个字和冒号必须原样保留，不能省略、不能换成别的写法。
+- 如果题目本身信息不全、或你无法确定正确答案，明确写「题目信息不足，无法确定」而不要瞎编。
+- 解题过程要讲清楚「为什么」，便于学生真正理解、避免下次再错。
+- 语言用简体中文，数学符号用常规写法即可。"""
+
+
+def solve_mistake(question: str, student_answer: str = "",
+                  knowledge_point: str = "") -> str:
+    """用文本模型给一道错题补写正确答案 + 解题过程（V2）。
+
+    纯文本调用，不需要图片：题目原文在学生入库时已经存在。按 VISION_BACKEND 决定走
+    云端 API 还是本机 Ollama，但模型名取文本模型（TEXT_MODEL_API / OLLAMA_TEXT_MODEL）。
+    返回模型原文；失败抛异常，由上层兜底。
+    """
+    prompt = SOLVE_PROMPT_TMPL.format(
+        question=(question or "").strip() or "（无题目原文）",
+        student_answer=(student_answer or "").strip() or "（空白）",
+        knowledge_point=(knowledge_point or "").strip() or "未标注",
+    )
+    if config.VISION_BACKEND == "api":
+        # 复用云端 OpenAI 兼容接口，但不带图、只发文本，模型换成文本模型
+        payload = {
+            "model": config.TEXT_MODEL_API,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0,
+            "max_tokens": 2048,
+        }
+        req = urllib.request.Request(
+            f"{config.VISION_API_BASE}/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json",
+                     "Authorization": f"Bearer {config.VISION_API_KEY}"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=config.VISION_TIMEOUT) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "replace")[:300]
+            raise RuntimeError(_friendly_err(RuntimeError(f"HTTP {e.code}：{body}"))) from e
+        except Exception as e:
+            raise RuntimeError(_friendly_err(e)) from e
+        try:
+            return data["choices"][0]["message"]["content"] or ""
+        except (KeyError, IndexError, TypeError) as e:
+            raise RuntimeError(f"文本模型 API 响应格式异常：{str(data)[:300]}") from e
+
+    if config.VISION_BACKEND == "ollama":
+        payload = {
+            "model": config.OLLAMA_TEXT_MODEL,
+            "prompt": prompt,
+            "stream": False,
+            "options": {"temperature": 0, "num_predict": 2048},
+        }
+        req = urllib.request.Request(
+            f"{config.OLLAMA_URL}/api/generate",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=config.VISION_TIMEOUT) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except Exception as e:
+            raise RuntimeError(_friendly_err(e)) from e
+        return data.get("response", "")
+
+    raise RuntimeError(f"未知的视觉后端：{config.VISION_BACKEND}")
+
+
+def _parse_json_fence(text: str):
+    """从模型输出里抠出 JSON：优先 ```json 代码块，否则找最外层 {} 或 []。
+
+    视觉模型有时不严格遵循「只输出对象」的要求，可能输出 [ {...} ] 数组包对象，
+    或 { "scores": [...] }。这里兼容两种：先试对象，再试数组。
+    解析失败时做一轮容错清洗（去尾逗号、去注释、去 BOM），尽量救回来。
+    """
+    if not text:
+        return None
+    text = text.strip().lstrip("\ufeff")
+    m = re.search(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", text, re.S)
+    if m:
+        candidate = m.group(1)
+    else:
+        candidate = None
+        for open_ch, close_ch in (("{", "}"), ("[", "]")):
+            s = text.find(open_ch)
+            e = text.rfind(close_ch)
+            if s != -1 and e != -1 and e > s:
+                candidate = text[s:e + 1]
+                break
+    if not candidate:
+        return None
+    try:
+        return json.loads(candidate)
+    except json.JSONDecodeError:
+        pass
+    # 容错清洗后重试
+    cleaned = _sanitize_json(candidate)
+    if cleaned is not None:
+        try:
+            return json.loads(cleaned)
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
+def _sanitize_json(s: str):
+    """对模型输出的「接近合法但有小瑕疵」的 JSON 做清洗，返回可解析的字符串或 None。
+
+    处理：去掉 JSON 对象/数组内部的尾逗号（},] / ,} / ,]）、去掉 // 和 # 注释行、
+    把中文逗号/引号等常见误用恢复成英文。只做保守替换，不强行拆解字符串。
+    """
+    if not s:
+        return None
+    out = s
+    # 1) 去尾逗号： , 后面紧跟 } 或 ]
+    out = re.sub(r",\s*([}\]])", r"\1", out)
+    # 2) 去 // 行注释 与 # 行注释（只处理行首/独立行，避免误删字符串里的 #）
+    out = re.sub(r"^\s*//[^\n]*", "", out, flags=re.M)
+    out = re.sub(r"^\s*#[^\n]*", "", out, flags=re.M)
+    # 3) 中文标点恢复（键名/值附近常见的全角冒号、逗号、引号）
+    out = out.replace("：", ":").replace("，", ",").replace("“", '"').replace("”", '"')
+    return out if out != s else s
+
+
+# ---------------------------------------------------------------- 成绩表提取
+
+SCORE_PROMPT = """你是成绩单识别助手。请识别这张成绩表照片，提取其中的成绩信息。
+只输出 JSON，不要任何解释。
+
+要求：
+1. 字段：exam_name(考试名)、exam_date(考试日期 YYYY-MM-DD，识别不到就填空字符串)、
+   subject(科目)、score(分数，数字)、full_score(满分，数字)、
+   rank(名次，数字，越小越好；识别不到填 null)、rank_total(排名总人数/参与人数，识别不到填 null)。
+2. 一张表可能有多科成绩，用 JSON 数组返回，形如：
+   {"exam_name":"...","exam_date":"...","scores":[{"subject":"语文","score":92,"full_score":120,"rank":15,"rank_total":50}, ...]}
+3. 分数、满分、名次务必是数字；识别不清的分数宁可留空也不要瞎猜。
+4. 只输出 JSON。
+5. 【重要】输出必须是合法 JSON：字符串内不要换行、不要尾逗号、用英文双引号。
+   即使照片里识别不到任何内容，也必须输出 {"scores":[]}，不要输出空文本或纯文字解释。
+6. 【日期必须守规矩】exam_date 只能来自照片上真实出现的日期文字（如「2026.11.05」「2026-11-05」
+   「2026年11月5日」），统一转成 YYYY-MM-DD。照片里**没有**日期信息时，exam_date 必须是
+   空字符串 ""——绝对不要推测、不要沿用示例值、不要填今天、不要编一个「看起来合理」的日期。
+   宁可为空让家长补填，也不能给出假日期。
+7. 【满分必须守规矩】full_score 只能来自照片上真实出现的满分数字（常见写法：「满分 120」
+   「总分/满分」列、「/120」「120分」）。照片里**没有**满分信息时，full_score 必须填 0
+   （表示未知）——绝对不要默认猜成 100、不要按「常见的满分」瞎填。前端确认页会对满分 0
+   的行提示家长补填。宁可为 0 让家长补填，也不能默认 100 算错得分率。
+8. 【看清表格结构】一张成绩表可能有两种形态：①横向「姓名在左、各科成绩在右」的宽表
+   （一行一个学生、一列一科）；②纵向「一科一行」的长表。先看清表头再判断：
+   - 若是形态①（表头是「姓名/语文/数学/英语…」），只提取**你自己的那一行**（名字对应的人），
+     不要把每个学生都拆成多条、也不要每科各算一个名次；
+   - 若是形态②（表头是「科目/分数/名次」），按科逐行提取。
+   名次 rank 是「这个学生这次考试的总名次」，不是每科各一个名次；一张表里同一个人的
+   名次只出现一次。
+9. 【总分不是科目】「总分」「合计」这一列/这一行是各科加总，不是科目，**不要**把总分
+   当成一个 subject 提取进来。只提取语文/数学/英语/物理等真实科目。"""
+
+
+def _clean_exam_date(s: str) -> str:
+    """把模型给的日期规整成 YYYY-MM-DD；认不出来就返回空字符串。
+
+    F9 的第二道闸：prompt 已经要求「照片里没有日期就留空」，但小模型仍会照着
+    示例编一个（实测编出 2026-10-01）。这里只认「年-月-日」形态，其余一律清空——
+    宁可让家长在确认页补填，也不能把编造的日期悄悄存进库。
+    """
+    s = (s or "").strip()
+    if not s:
+        return ""
+    m = re.match(r"^(\d{4})\s*[-./年]\s*(\d{1,2})\s*[-./月]\s*(\d{1,2})\s*日?$", s)
+    if not m:
+        return ""
+    y, mo, d = (int(x) for x in m.groups())
+    if not (1 <= mo <= 12 and 1 <= d <= 31):
+        return ""
+    return f"{y:04d}-{mo:02d}-{d:02d}"
+
+
+def extract_scores(image_path: str) -> dict:
+    """提取成绩表。返回 {"ok":True,"exam_name","exam_date","scores":[...],"raw"} 或 {"ok":False,"error"}。"""
+    size = _image_size(image_path)
+    hint = _shape_hint(size, "成绩表", "表头和各科分数都要在画面里")
+    if hint:
+        return {"ok": False, "error": hint}
+    try:
+        img, mime = _encode_image(image_path)
+        parsed, raw = _call_vision_with_retry(SCORE_PROMPT, img, mime)
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": f"视觉模型调用失败：{e}"}
+    if isinstance(parsed, list):
+        # 模型可能直接输出数组，兼容两种形态：
+        #   [ {exam_name, exam_date, scores:[...]} ]  → 整个对象摘出来（否则会丢考试名/日期）
+        #   [ {subject, score, ...}, ... ]            → 数组本身是成绩行，包成 scores
+        if parsed and isinstance(parsed[0], dict) and "scores" in parsed[0]:
+            parsed = dict(parsed[0])
+        elif parsed and isinstance(parsed[0], dict) and "score" in parsed[0]:
+            parsed = {"scores": parsed}
+        else:
+            parsed = {}
+    if not parsed or "scores" not in parsed:
+        return {"ok": False, "raw": raw,
+                "error": "模型输出无法解析为成绩 JSON（可能照片太糊或不是成绩表）"}
+    scores = []
+    _total_keys = {"总分", "合计", "总计", "总分合计"}   # 总分不是科目，兜底过滤
+    for s in parsed.get("scores", []):
+        try:
+            subj = str(s.get("subject", "")).strip()
+            if subj in _total_keys:
+                continue   # 把「总分」误当科目，跳过
+            full = float(s.get("full_score"))
+            if full <= 0:
+                full = 0.0   # 满分识别不到/非法 → 归 0（表示未知），前端确认页提示补填
+            scores.append({
+                "subject": subj,
+                "score": float(s.get("score")),
+                "full_score": full,
+                "rank": int(s["rank"]) if s.get("rank") not in (None, "") else None,
+                "rank_total": int(s["rank_total"]) if s.get("rank_total") not in (None, "") else None,
+            })
+        except (TypeError, ValueError):
+            continue  # 单条脏数据跳过，不整张表失败
+    if not scores:
+        return {"ok": False, "raw": raw, "error": "未提取到有效成绩行"}
+    return {"ok": True, "exam_name": str(parsed.get("exam_name", "")).strip(),
+            "exam_date": _clean_exam_date(str(parsed.get("exam_date", ""))),
+            "scores": scores, "raw": raw}
+
+
+# ---------------------------------------------------------------- 错题提取
+
+MISTAKE_PROMPT = """你是试卷错题整理助手。请识别这张试卷照片，提取其中的错题条目。
+只输出 JSON，不要任何解释。
+
+要求：
+1. 对每道错题提取：question_no(题号，字符串)、question_text(题目原文，尽量完整)、
+   student_answer(学生写的答案，识别不到填空字符串)、
+   error_type(错因归类，四选一：计算错误 / 概念不清 / 审题失误 / 空白)、
+   knowledge_point(该题考察的知识点，用简短名词，如「二次函数」「分数运算」)、
+   correct_answer(该题的正确答案，识别不到就根据题目自己求解给出)、
+   solution(解题过程/思路，数学、物理、化学题必须给出分步推导，用简短清晰的步骤)。
+2. 错因归类标准：
+   - 计算错误：方法对但算错
+   - 概念不清：公式/概念理解错
+   - 审题失误：看错条件、漏条件
+   - 空白：完全没写
+3. correct_answer 和 solution 是给家长辅导用的，数学/物理/化学题务必认真给出正确答案和完整解题过程；
+   文科题 solution 可简要说明要点。
+   correct_answer 只写最终答案（不要解释、不要推测）；solution 写清晰的分步过程（每步一句话）。
+   如果图片里某个字/符号看不清，按最合理的常规理解补全即可，不要反复纠结、不要输出你的推理过程。
+4. 只提取「做错的题」，全对的题不要列。
+5. 用 JSON 数组返回，形如：
+   {"mistakes":[{"question_no":"3","question_text":"...","student_answer":"...","error_type":"计算错误","knowledge_point":"...","correct_answer":"...","solution":"..."}, ...]}
+6. 只输出 JSON。
+7. 【重要】输出必须是合法 JSON：字符串内不要换行、不要尾逗号、用英文双引号。
+   即使照片里没有错题（全对），也必须输出 {"mistakes":[]}，不要输出空文本或纯文字解释。"""
+
+
+def extract_mistakes(image_path: str) -> dict:
+    """提取错题。返回 {"ok":True,"mistakes":[...],"raw"} 或 {"ok":False,"error"}。"""
+    size = _image_size(image_path)
+    hint = _shape_hint(size, "试卷")
+    if hint:
+        return {"ok": False, "error": hint}
+    try:
+        img, mime = _encode_image(image_path)
+        parsed, raw = _call_vision_with_retry(MISTAKE_PROMPT, img, mime)
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": f"视觉模型调用失败：{e}"}
+    if isinstance(parsed, list):
+        parsed = {"mistakes": parsed}          # 模型可能直接输出数组，包成对象
+    if not parsed or "mistakes" not in parsed:
+        return {"ok": False, "raw": raw,
+                "error": "模型输出无法解析为错题 JSON（可能照片太糊或不是试卷）"}
+    items = []
+    for m in parsed.get("mistakes", []):
+        if not isinstance(m, dict):
+            continue
+        items.append({
+            "question_no": str(m.get("question_no", "")).strip(),
+            "question_text": str(m.get("question_text", "")).strip(),
+            "student_answer": str(m.get("student_answer", "")).strip(),
+            "error_type": str(m.get("error_type", "")).strip(),
+            "knowledge_point": str(m.get("knowledge_point", "")).strip(),
+            "correct_answer": str(m.get("correct_answer", "")).strip(),
+            "solution": str(m.get("solution", "")).strip(),
+        })
+    if not items:
+        # 模型明确返回 {"mistakes":[]}：要么真的全对，要么画面里没题（只拍了表头/分数条）
+        where = f"{size[0]}×{size[1]} 的图" if size else "这张图"
+        return {"ok": False, "raw": raw,
+                "error": f"{where}里没有识别到错题：可能题目全对、照片太糊，"
+                         "或只拍到了分数/表头没拍到题目。请重拍整页试卷（含题目和你的作答）再试。"}
+    return {"ok": True, "mistakes": items, "raw": raw}
+
+
+if __name__ == "__main__":
+    import sys
+    if len(sys.argv) < 2:
+        print("用法：python extractor.py <图片路径> [scores|mistakes]")
+        sys.exit(1)
+    img = sys.argv[1]
+    mode = sys.argv[2] if len(sys.argv) > 2 else "scores"
+    fn = extract_scores if mode == "scores" else extract_mistakes
+    result = fn(img)
+    print(json.dumps(result, ensure_ascii=False, indent=2))

@@ -1,0 +1,696 @@
+"""SQLite 数据层：用户/会话/验证码 + 考试/成绩/错题/设置。
+
+设计要点：
+- 手机号 = 唯一账号（users.phone 唯一索引）。身份永远是 user_id，昵称只用于显示。
+- 数据隔离（安全底线）：exams / scores / mistakes 全部挂 user_id，所有查询强制带
+  WHERE user_id=当前用户——漏一条就串数据。settings 也按用户分开。
+- 老库迁移：现有表自动补 user_id 列（默认 0 = 无主数据），可用 migrate_legacy.py
+  把无主数据归到某个账号。
+- 错题表带 status：pending(待确认) / confirmed(已确认)。提取结果先以 pending 入库，
+  前端「确认/修改」页改完才转 confirmed，识别错误不会直接落成有效数据。
+"""
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import config
+
+
+def _conn() -> sqlite3.Connection:
+    config.UPLOAD_DIR.mkdir(exist_ok=True)
+    conn = sqlite3.connect(config.DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+@contextmanager
+def _db():
+    """统一的连接上下文：commit 后一定 close，避免句柄堆积导致 database is locked。"""
+    conn = _conn()
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _now() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _ensure_column(c: sqlite3.Connection, table: str, col: str, ddl: str) -> None:
+    """老库自动迁移：缺列就 ALTER TABLE 加上（NOT NULL 必须带默认值）。"""
+    cols = [r[1] for r in c.execute(f"PRAGMA table_info({table})")]
+    if col not in cols:
+        c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+
+
+def init_db() -> None:
+    with _db() as c:
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS users (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            phone         TEXT NOT NULL UNIQUE,      -- 手机号 = 唯一账号
+            password_hash TEXT NOT NULL,             -- pbkdf2: salt$hash
+            nickname      TEXT NOT NULL,
+            created_at    TEXT NOT NULL,
+            is_admin      INTEGER NOT NULL DEFAULT 0, -- 1=管理员（可看用户管理、建号）
+            login_count   INTEGER NOT NULL DEFAULT 0  -- 累计登录次数
+        );
+
+        CREATE TABLE IF NOT EXISTS sessions (
+            token      TEXT PRIMARY KEY,             -- 登录后发 token，后续请求带 token 认身份
+            user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+
+        -- 登录失败锁定：同手机号连续输错 N 次锁 M 分钟，防止线上慢速爆破密码
+        CREATE TABLE IF NOT EXISTS login_attempts (
+            phone        TEXT PRIMARY KEY,
+            fail_count   INTEGER NOT NULL DEFAULT 0,
+            locked_until TEXT                       -- ISO 时间，未锁为 NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS sms_codes (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            phone      TEXT NOT NULL,
+            purpose    TEXT NOT NULL,                -- register / reset，码与用途绑定
+            code       TEXT NOT NULL,                -- 6 位纯数字
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            used       INTEGER DEFAULT 0,            -- 用完即焚：验证成功即失效
+            fail_count INTEGER DEFAULT 0            -- 输错累计，5 次作废
+        );
+        CREATE INDEX IF NOT EXISTS idx_sms_phone ON sms_codes(phone, purpose);
+
+        CREATE TABLE IF NOT EXISTS exams (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id    INTEGER NOT NULL DEFAULT 0 REFERENCES users(id) ON DELETE CASCADE,
+            name       TEXT NOT NULL,                -- 考试名，如「初二上期中」
+            exam_date  TEXT NOT NULL,                -- YYYY-MM-DD，按此排序
+            note       TEXT DEFAULT ''
+        );
+
+        CREATE TABLE IF NOT EXISTS scores (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id     INTEGER NOT NULL DEFAULT 0 REFERENCES users(id) ON DELETE CASCADE,
+            exam_id     INTEGER NOT NULL REFERENCES exams(id) ON DELETE CASCADE,
+            subject     TEXT NOT NULL,               -- 科目，不限（语文/数学/英语/物理…）
+            score       REAL NOT NULL,               -- 绝对分
+            full_score  REAL NOT NULL,               -- 满分
+            rank        INTEGER,                     -- 名次，越小越好
+            rank_total  INTEGER,                     -- 排名口径（参与排名总人数）
+            score_rate  REAL NOT NULL,               -- 得分率 %，= score/full*100
+            UNIQUE(exam_id, subject)
+        );
+
+        CREATE TABLE IF NOT EXISTS mistakes (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id        INTEGER NOT NULL DEFAULT 0 REFERENCES users(id) ON DELETE CASCADE,
+            exam_id        INTEGER NOT NULL REFERENCES exams(id) ON DELETE CASCADE,
+            subject        TEXT NOT NULL,
+            question_no    TEXT,                     -- 题号，可能是「第3题」「3」或大题号
+            question_text  TEXT,                     -- 题目原文（提取，可空）
+            student_answer TEXT,                     -- 学生答案（提取，可空）
+            error_type     TEXT,                     -- 计算错误/概念不清/审题失误/空白
+            knowledge_point TEXT,                    -- 知识点
+            correct_answer TEXT,                     -- 正确答案（提取，可空）
+            solution       TEXT,                     -- 解题过程/思路（数理化，提取，可空）
+            status         TEXT DEFAULT 'pending',   -- pending 待确认 / confirmed 已确认
+            created_at     TEXT NOT NULL
+        );
+
+        -- 用户设置表（警戒线阈值按用户隔离；老的全局 settings 表保留不再使用）
+        CREATE TABLE IF NOT EXISTS user_settings (
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            key     TEXT NOT NULL,
+            value   TEXT NOT NULL,
+            PRIMARY KEY (user_id, key)
+        );
+        """)
+        # 老库迁移：业务表缺 user_id 列就补上（默认 0 = 无主数据）。
+        # 必须在建索引之前补列，否则索引引用的 user_id 不存在。
+        _ensure_column(c, "exams", "user_id", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(c, "scores", "user_id", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(c, "mistakes", "user_id", "INTEGER NOT NULL DEFAULT 0")
+        # 用户表新字段：管理员标识 + 登录次数（老库补列）
+        _ensure_column(c, "users", "is_admin", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(c, "users", "login_count", "INTEGER NOT NULL DEFAULT 0")
+        # 考试缩略图：识别后压缩留存的原图缩略图相对路径（相对 uploads/<uid>/thumb/），
+        # 空字符串 = 没有图（老数据/未上传）。原图不保留，只留压缩版省空间。
+        _ensure_column(c, "exams", "image", "TEXT DEFAULT ''")
+        # 错题新字段：正确答案 + 解题过程（老库补列）
+        _ensure_column(c, "mistakes", "correct_answer", "TEXT")
+        _ensure_column(c, "mistakes", "solution", "TEXT")
+        # V2：AI 补写的解题过程（与人工确认过的 solution 分开存，不覆盖）
+        _ensure_column(c, "mistakes", "ai_solution", "TEXT")
+        _ensure_column(c, "mistakes", "ai_solution_status", "TEXT")
+        c.executescript("""
+        CREATE INDEX IF NOT EXISTS idx_exams_user ON exams(user_id);
+        CREATE INDEX IF NOT EXISTS idx_scores_exam ON scores(exam_id);
+        CREATE INDEX IF NOT EXISTS idx_scores_user ON scores(user_id);
+        CREATE INDEX IF NOT EXISTS idx_mistakes_exam ON mistakes(exam_id);
+        CREATE INDEX IF NOT EXISTS idx_mistakes_user ON mistakes(user_id);
+        CREATE INDEX IF NOT EXISTS idx_mistakes_status ON mistakes(status);
+        """)
+        _ensure_settings_row(c)
+
+
+def _ensure_settings_row(c: sqlite3.Connection) -> None:
+    """老 settings 表里的全局阈值迁一份到 id=1 的默认用户设置（存在该用户时）。"""
+    c.execute("""CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)""")
+    rows = dict(c.execute("SELECT key, value FROM settings").fetchall())
+    if rows:
+        has_default_user = c.execute("SELECT id FROM users WHERE id=1").fetchone()
+        if has_default_user:
+            for k, v in rows.items():
+                c.execute("INSERT INTO user_settings(user_id,key,value) VALUES(1,?,?) "
+                          "ON CONFLICT(user_id,key) DO NOTHING", (k, v))
+
+
+# ================= 用户 / 会话 / 验证码 =================
+
+def create_user(phone: str, password_hash: str, nickname: str) -> int | None:
+    """创建用户。手机号已存在返回 None（调用方先查重，这里再兜一层唯一索引）。"""
+    with _db() as c:
+        try:
+            cur = c.execute(
+                "INSERT INTO users(phone, password_hash, nickname, created_at) VALUES(?,?,?,?)",
+                (phone, password_hash, nickname, _now()))
+            return cur.lastrowid
+        except sqlite3.IntegrityError:
+            return None
+
+
+def get_user_by_phone(phone: str) -> dict | None:
+    with _db() as c:
+        row = c.execute("SELECT * FROM users WHERE phone=?", (phone,)).fetchone()
+        return dict(row) if row else None
+
+
+def get_user(uid: int) -> dict | None:
+    with _db() as c:
+        row = c.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+        return dict(row) if row else None
+
+
+def is_admin(uid: int) -> bool:
+    """判断是否管理员：优先看 users.is_admin 字段，其次兜底 id=1（首个账号默认管理员）。"""
+    with _db() as c:
+        row = c.execute("SELECT is_admin FROM users WHERE id=?", (uid,)).fetchone()
+        if row is None:
+            return False
+        return bool(row["is_admin"]) or uid == 1
+
+
+def set_admin(uid: int, is_admin_flag: bool) -> None:
+    with _db() as c:
+        c.execute("UPDATE users SET is_admin=? WHERE id=?", (1 if is_admin_flag else 0, uid))
+
+
+def bump_login_count(uid: int) -> None:
+    """登录成功后调用：累计登录次数 +1。"""
+    with _db() as c:
+        c.execute("UPDATE users SET login_count=login_count+1 WHERE id=?", (uid,))
+
+
+# ---- 登录失败锁定（暴力破解防护）----
+# 计数按手机号（不是 uid）：不存在的手机号也计入，避免攻击者换不存在的号试密码。
+
+def login_locked_seconds(phone: str) -> int:
+    """返回还需锁定多少秒（0 表示未锁）。锁到期自动清零失败计数。"""
+    with _db() as c:
+        row = c.execute("SELECT fail_count, locked_until FROM login_attempts WHERE phone=?",
+                        (phone,)).fetchone()
+        if not row:
+            return 0
+        if row["locked_until"]:
+            left = (datetime.fromisoformat(row["locked_until"]) - datetime.now()).total_seconds()
+            if left > 0:
+                return int(left) + 1
+            c.execute("UPDATE login_attempts SET fail_count=0, locked_until=NULL WHERE phone=?",
+                      (phone,))
+        return 0
+
+
+def login_fail(phone: str) -> int:
+    """记一次失败，返回当前连续失败次数。达到上限时锁定，返回 -1 表示本次触发锁定。"""
+    with _db() as c:
+        row = c.execute("SELECT fail_count, locked_until FROM login_attempts WHERE phone=?",
+                        (phone,)).fetchone()
+        # 锁已过期：从 0 重新计数
+        if row and row["locked_until"] and \
+                datetime.fromisoformat(row["locked_until"]) <= datetime.now():
+            row = None
+            c.execute("UPDATE login_attempts SET fail_count=0, locked_until=NULL WHERE phone=?",
+                      (phone,))
+        fails = (row["fail_count"] if row else 0) + 1
+        if fails >= config.LOGIN_MAX_FAILS:
+            until = (datetime.now() + timedelta(minutes=config.LOGIN_LOCK_MINUTES)).isoformat()
+            c.execute("""INSERT INTO login_attempts(phone,fail_count,locked_until) VALUES(?,?,?)
+                         ON CONFLICT(phone) DO UPDATE SET fail_count=excluded.fail_count,
+                         locked_until=excluded.locked_until""", (phone, fails, until))
+            return -1
+        c.execute("""INSERT INTO login_attempts(phone,fail_count,locked_until) VALUES(?,?,NULL)
+                     ON CONFLICT(phone) DO UPDATE SET fail_count=excluded.fail_count,
+                     locked_until=NULL""", (phone, fails))
+        return fails
+
+
+def login_success(phone: str) -> None:
+    """登录成功：清零该手机号的失败计数和锁定。"""
+    with _db() as c:
+        c.execute("DELETE FROM login_attempts WHERE phone=?", (phone,))
+
+
+def list_users() -> list[dict]:
+    """管理员视角：全部用户（含管理员标识、登录次数）。
+    is_admin 用「列值 or id==1」兜底，与 is_admin() 判定一致。"""
+    with _db() as c:
+        rows = [dict(r) for r in c.execute(
+            "SELECT id, phone, nickname, created_at, is_admin, login_count "
+            "FROM users ORDER BY id")]
+    for r in rows:
+        r["is_admin"] = bool(r["is_admin"]) or r["id"] == 1
+    return rows
+
+
+def update_password(uid: int, password_hash: str) -> None:
+    """设新密码后旧密码立即失效（哈希换掉）。"""
+    with _db() as c:
+        c.execute("UPDATE users SET password_hash=? WHERE id=?", (password_hash, uid))
+
+
+def clear_sessions(uid: int, except_token: str | None = None) -> None:
+    """作废某用户的会话（改密/找回后调用，踢掉拿旧密码换来的登录态）。
+    except_token 用于「修改密码」场景：保留当前会话，只踢其他设备。"""
+    with _db() as c:
+        if except_token:
+            c.execute("DELETE FROM sessions WHERE user_id=? AND token!=?", (uid, except_token))
+        else:
+            c.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+
+
+def update_nickname(uid: int, nickname: str) -> None:
+    with _db() as c:
+        c.execute("UPDATE users SET nickname=? WHERE id=?", (nickname, uid))
+
+
+def save_session(token: str, user_id: int, created: datetime, expires: datetime) -> None:
+    with _db() as c:
+        c.execute("INSERT INTO sessions(token,user_id,created_at,expires_at) VALUES(?,?,?,?)",
+                  (token, user_id, created.strftime("%Y-%m-%d %H:%M:%S"),
+                   expires.strftime("%Y-%m-%d %H:%M:%S")))
+
+
+def delete_session(token: str) -> None:
+    with _db() as c:
+        c.execute("DELETE FROM sessions WHERE token=?", (token,))
+
+
+def delete_expired_sessions(now: datetime) -> None:
+    with _db() as c:
+        c.execute("DELETE FROM sessions WHERE expires_at < ?", (now.strftime("%Y-%m-%d %H:%M:%S"),))
+
+
+def get_session_user(token: str) -> dict | None:
+    with _db() as c:
+        row = c.execute(
+            "SELECT s.user_id, s.expires_at, u.phone, u.nickname "
+            "FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=?",
+            (token,)).fetchone()
+        return dict(row) if row else None
+
+
+def save_sms_code(phone: str, purpose: str, code: str, now: datetime, ttl: int) -> None:
+    exp = (now + timedelta(seconds=ttl)).strftime("%Y-%m-%d %H:%M:%S")
+    with _db() as c:
+        c.execute("INSERT INTO sms_codes(phone,purpose,code,created_at,expires_at) "
+                  "VALUES(?,?,?,?,?)",
+                  (phone, purpose, code, now.strftime("%Y-%m-%d %H:%M:%S"), exp))
+
+
+def sms_recently_sent(phone: str, now: datetime, seconds: int) -> bool:
+    since = (now - timedelta(seconds=seconds)).strftime("%Y-%m-%d %H:%M:%S")
+    with _db() as c:
+        row = c.execute("SELECT 1 FROM sms_codes WHERE phone=? AND created_at>? LIMIT 1",
+                        (phone, since)).fetchone()
+        return row is not None
+
+
+def sms_sent_today(phone: str, now: datetime) -> int:
+    day = now.strftime("%Y-%m-%d")
+    with _db() as c:
+        return c.execute("SELECT COUNT(*) FROM sms_codes WHERE phone=? AND created_at LIKE ?",
+                         (phone, f"{day}%")).fetchone()[0]
+
+
+def get_active_sms_code(phone: str, purpose: str) -> dict | None:
+    """取该手机号+用途下最新的未使用验证码（码与用途绑定，注册的码不能拿去重置密码）。"""
+    with _db() as c:
+        row = c.execute(
+            "SELECT * FROM sms_codes WHERE phone=? AND purpose=? AND used=0 "
+            "ORDER BY id DESC LIMIT 1", (phone, purpose)).fetchone()
+        return dict(row) if row else None
+
+
+def last_sms_code(phone: str, purpose: str) -> dict | None:
+    """取该手机号+用途下最近一条验证码（含已用/已过期），用于给出准确提示：
+    「已使用失效」和「已过期」是两回事，别让用户以为白等 5 分钟。"""
+    with _db() as c:
+        row = c.execute(
+            "SELECT * FROM sms_codes WHERE phone=? AND purpose=? ORDER BY id DESC LIMIT 1",
+            (phone, purpose)).fetchone()
+        return dict(row) if row else None
+
+
+def bump_sms_fail(code_id: int) -> None:
+    with _db() as c:
+        c.execute("UPDATE sms_codes SET fail_count=fail_count+1 WHERE id=?", (code_id,))
+
+
+def mark_sms_used(code_id: int) -> None:
+    with _db() as c:
+        c.execute("UPDATE sms_codes SET used=1 WHERE id=?", (code_id,))
+
+
+# ================= 设置（警戒线阈值，按用户隔离） =================
+
+DEFAULT_SETTINGS = {
+    "red_line_score_rate": config.RED_LINE_SCORE_RATE,
+    "red_line_rank": config.RED_LINE_RANK,
+}
+
+
+def get_settings(user_id: int) -> dict:
+    with _db() as c:
+        rows = dict(c.execute(
+            "SELECT key, value FROM user_settings WHERE user_id=?", (user_id,)).fetchall())
+    return {
+        "red_line_score_rate": float(rows.get("red_line_score_rate",
+                                              DEFAULT_SETTINGS["red_line_score_rate"])),
+        "red_line_rank": int(rows.get("red_line_rank", DEFAULT_SETTINGS["red_line_rank"])),
+    }
+
+
+def set_setting(user_id: int, key: str, value) -> None:
+    with _db() as c:
+        c.execute("INSERT INTO user_settings(user_id,key,value) VALUES(?,?,?) "
+                  "ON CONFLICT(user_id,key) DO UPDATE SET value=excluded.value",
+                  (user_id, key, str(value)))
+
+
+# ================= 考试（全部强制带 user_id） =================
+
+def add_exam(user_id: int, name: str, exam_date: str, note: str = "", image: str = "") -> int:
+    with _db() as c:
+        cur = c.execute("INSERT INTO exams(user_id, name, exam_date, note, image) VALUES(?,?,?,?,?)",
+                        (user_id, name, exam_date, note, image))
+        return cur.lastrowid
+
+
+def set_exam_image(user_id: int, exam_id: int, image: str) -> bool:
+    """把识别后生成的缩略图路径挂到考试上（带属主校验，只更新本人考试）。"""
+    with _db() as c:
+        cur = c.execute("UPDATE exams SET image=? WHERE id=? AND user_id=?",
+                        (image, exam_id, user_id))
+        return cur.rowcount > 0
+
+
+def list_exams(user_id: int) -> list[dict]:
+    with _db() as c:
+        return [dict(r) for r in c.execute(
+            "SELECT * FROM exams WHERE user_id=? ORDER BY exam_date ASC", (user_id,))]
+
+
+def get_exam(user_id: int, exam_id: int) -> dict | None:
+    """带属主校验的取单条：不是本人的考试返回 None。"""
+    with _db() as c:
+        row = c.execute("SELECT * FROM exams WHERE id=? AND user_id=?",
+                        (exam_id, user_id)).fetchone()
+        return dict(row) if row else None
+
+
+def find_exam(user_id: int, name: str, exam_date: str) -> dict | None:
+    """按 用户+考试名+日期 找已有考试，用于入库去重（F6）。
+    返回最早那条，附带该考试已有的科目，方便前端提示「覆盖还是新建」。"""
+    with _db() as c:
+        row = c.execute(
+            "SELECT * FROM exams WHERE user_id=? AND name=? AND exam_date=? ORDER BY id LIMIT 1",
+            (user_id, name, exam_date)).fetchone()
+        if not row:
+            return None
+        exam = dict(row)
+        exam["subjects"] = [r["subject"] for r in c.execute(
+            "SELECT subject FROM scores WHERE exam_id=? ORDER BY subject", (exam["id"],))]
+        return exam
+
+
+def delete_exam(user_id: int, exam_id: int) -> bool:
+    """删除考试：带属主校验。成绩与错题靠外键 ON DELETE CASCADE 一起清掉
+    （_conn() 已开 PRAGMA foreign_keys=ON）。不是本人的考试返回 False。"""
+    with _db() as c:
+        cur = c.execute("DELETE FROM exams WHERE id=? AND user_id=?", (exam_id, user_id))
+        return cur.rowcount > 0
+
+
+def merge_duplicate_exams(user_id: int | None = None) -> list[dict]:
+    """把同名同日期的重复考试合并成一条（F6 收尾：同一次考试不该拆成两张卡片）。
+
+    判定「同一场考试」的口径与入库去重完全一致——同一用户 + 考试名 + 考试日期。
+    修复前的重复入库留下了脏数据：一场考试两条 exams 记录，页面上并排两张卡片、
+    曲线上同一天重复打点、错题也翻倍。
+
+    合并策略（宁保不丢）：
+      - 保留 id 最小的一条（最早创建，曲线按日期排序时本来排在最前）；
+      - 重复条的成绩并入保留条：同科目冲突时以后写入的那份为准，名次/排名人数
+        等可空字段互相补全，绝不因为合并把已有数值抹成空；
+      - 错题整体迁移到保留条，再按「科目+题号+题干」去掉完全重复的题；
+      - 最后删除多余的 exams 记录（此时成绩与错题都已迁走）。
+    user_id 传 None 表示处理全库（启动自愈用）。返回被合并的组，供日志与接口告知。
+    """
+    sql_where = "" if user_id is None else "WHERE user_id=?"
+    params: tuple = () if user_id is None else (user_id,)
+    groups: list[dict] = []
+    with _db() as c:
+        rows = c.execute(
+            f"SELECT user_id, name, exam_date, GROUP_CONCAT(id) AS ids FROM exams {sql_where} "
+            "GROUP BY user_id, name, exam_date HAVING COUNT(*) > 1", params).fetchall()
+        for g in rows:
+            ids = sorted(int(x) for x in g["ids"].split(","))
+            keep, dups = ids[0], ids[1:]
+            for dup in dups:
+                for s in c.execute("SELECT * FROM scores WHERE exam_id=?", (dup,)).fetchall():
+                    cur = c.execute("SELECT * FROM scores WHERE exam_id=? AND subject=?",
+                                    (keep, s["subject"])).fetchone()
+                    if cur is None:
+                        c.execute("UPDATE scores SET exam_id=? WHERE id=?", (keep, s["id"]))
+                        continue
+                    if s["id"] > cur["id"]:
+                        # 重复条这份更晚写入 → 以它为准，先删旧的再迁移过来（避开唯一约束）
+                        c.execute("DELETE FROM scores WHERE id=?", (cur["id"],))
+                        c.execute("UPDATE scores SET exam_id=?, "
+                                  "rank=COALESCE(rank, ?), rank_total=COALESCE(rank_total, ?) "
+                                  "WHERE id=?", (keep, cur["rank"], cur["rank_total"], s["id"]))
+                    else:
+                        # 保留条这份更晚 → 留着它，只用重复条补全空着的名次信息
+                        c.execute("UPDATE scores SET rank=COALESCE(rank, ?), "
+                                  "rank_total=COALESCE(rank_total, ?) WHERE id=?",
+                                  (s["rank"], s["rank_total"], cur["id"]))
+                        c.execute("DELETE FROM scores WHERE id=?", (s["id"],))
+                c.execute("UPDATE mistakes SET exam_id=? WHERE exam_id=?", (keep, dup))
+                c.execute("DELETE FROM exams WHERE id=?", (dup,))
+            # 迁移后可能留下同一道错题的两份，只保留 id 最大（最近写入）的那条
+            c.execute(
+                "DELETE FROM mistakes WHERE exam_id=? AND id NOT IN ("
+                "  SELECT MAX(id) FROM mistakes WHERE exam_id=? "
+                "  GROUP BY subject, COALESCE(question_no,''), COALESCE(question_text,'')"
+                ")", (keep, keep))
+            groups.append({"user_id": g["user_id"], "name": g["name"],
+                           "exam_date": g["exam_date"], "kept": keep, "removed": dups})
+    return groups
+
+
+def update_score(user_id: int, exam_id: int, subject: str, fields: dict) -> bool:
+    """改单科成绩（F6）：只改传进来的字段，score_rate 随 score/full_score 重算。
+    带属主校验：考试不是本人 / 该科不存在都返回 False。"""
+    with _db() as c:
+        row = c.execute("SELECT * FROM scores WHERE exam_id=? AND user_id=? AND subject=?",
+                        (exam_id, user_id, subject)).fetchone()
+        if not row:
+            return False
+        cur = dict(row)
+        score = float(fields.get("score", cur["score"]))
+        full = float(fields.get("full_score", cur["full_score"]))
+        rank = fields.get("rank", cur["rank"])
+        rank_total = fields.get("rank_total", cur["rank_total"])
+        rate = round(score / full * 100, 2) if full else 0.0
+        c.execute("UPDATE scores SET score=?, full_score=?, rank=?, rank_total=?, score_rate=? "
+                  "WHERE id=?", (score, full, rank, rank_total, rate, cur["id"]))
+        return True
+
+
+# ================= 成绩 =================
+
+def upsert_scores(user_id: int, exam_id: int, rows: list[dict]) -> int:
+    """批量写入一次考试的多科成绩。rows 每项含 subject/score/full_score/rank/rank_total。
+    同一 (exam_id, subject) 覆盖写，返回写入条数。"""
+    n = 0
+    with _db() as c:
+        for r in rows:
+            score = float(r["score"])
+            full = float(r["full_score"])
+            rate = round(score / full * 100, 2) if full else 0.0
+            c.execute(
+                "INSERT INTO scores(user_id,exam_id,subject,score,full_score,rank,rank_total,score_rate) "
+                "VALUES(?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(exam_id,subject) DO UPDATE SET "
+                "user_id=excluded.user_id, score=excluded.score, full_score=excluded.full_score, "
+                "rank=excluded.rank, rank_total=excluded.rank_total, score_rate=excluded.score_rate",
+                (user_id, exam_id, r["subject"], score, full,
+                 r.get("rank"), r.get("rank_total"), rate))
+            n += 1
+    return n
+
+
+def list_scores(user_id: int, exam_id: int | None = None) -> list[dict]:
+    with _db() as c:
+        if exam_id is None:
+            return [dict(r) for r in c.execute(
+                "SELECT * FROM scores WHERE user_id=?", (user_id,))]
+        return [dict(r) for r in c.execute(
+            "SELECT * FROM scores WHERE user_id=? AND exam_id=? ORDER BY subject",
+            (user_id, exam_id))]
+
+
+# ================= 错题 =================
+
+def add_mistakes(user_id: int, exam_id: int, subject: str, items: list[dict],
+                 status: str = "pending") -> int:
+    """批量写入一次考试某科的错题。items 每项含 question_no/question_text/student_answer/
+    error_type/knowledge_point/correct_answer/solution。默认 pending 待确认，确认后才算数。"""
+    now = _now()
+    n = 0
+    with _db() as c:
+        for it in items:
+            c.execute(
+                "INSERT INTO mistakes(user_id,exam_id,subject,question_no,question_text,"
+                "student_answer,error_type,knowledge_point,correct_answer,solution,status,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (user_id, exam_id, subject, it.get("question_no"), it.get("question_text"),
+                 it.get("student_answer"), it.get("error_type"),
+                 it.get("knowledge_point"), it.get("correct_answer"), it.get("solution"),
+                 status, now))
+            n += 1
+    return n
+
+
+def confirm_mistakes(user_id: int, ids: list[int]) -> int:
+    """把指定错题从 pending 转 confirmed（用户确认后调用）。只动本人的错题。"""
+    with _db() as c:
+        q = ",".join("?" * len(ids))
+        cur = c.execute(
+            f"UPDATE mistakes SET status='confirmed' WHERE id IN ({q}) AND user_id=?",
+            [*ids, user_id])
+        return cur.rowcount
+
+
+def update_mistake(user_id: int, mid: int, fields: dict) -> bool:
+    """用户修改某条错题后回写。fields 只更新传入的键。返回是否确实动到了本人的记录。"""
+    allowed = {"question_no", "question_text", "student_answer",
+               "error_type", "knowledge_point", "correct_answer", "solution"}
+    sets = {k: v for k, v in fields.items() if k in allowed}
+    if not sets:
+        return False
+    cols = ", ".join(f"{k}=?" for k in sets)
+    vals = list(sets.values()) + [mid, user_id]
+    with _db() as c:
+        cur = c.execute(f"UPDATE mistakes SET {cols} WHERE id=? AND user_id=?", vals)
+        return cur.rowcount > 0
+
+
+def delete_mistakes(user_id: int, ids: list[int]) -> int:
+    with _db() as c:
+        q = ",".join("?" * len(ids))
+        cur = c.execute(f"DELETE FROM mistakes WHERE id IN ({q}) AND user_id=?",
+                        [*ids, user_id])
+        return cur.rowcount
+
+
+def get_mistake(user_id: int, mid: int) -> dict | None:
+    """取单条错题（校验归属）。返回 dict 或 None。"""
+    with _db() as c:
+        row = c.execute("SELECT * FROM mistakes WHERE id=? AND user_id=?",
+                        (mid, user_id)).fetchone()
+        return dict(row) if row else None
+
+
+def set_mistake_ai_solution(user_id: int, mid: int, ai_solution: str,
+                            status: str) -> bool:
+    """写入 AI 补写的解题过程（单独字段，不碰人工确认过的 solution）。"""
+    with _db() as c:
+        cur = c.execute(
+            "UPDATE mistakes SET ai_solution=?, ai_solution_status=? "
+            "WHERE id=? AND user_id=?",
+            (ai_solution, status, mid, user_id))
+        return cur.rowcount > 0
+
+
+def list_mistakes(user_id: int, exam_id: int | None = None, status: str | None = None,
+                  subject: str | None = None) -> list[dict]:
+    conds, params = ["user_id=?"], [user_id]
+    if exam_id is not None:
+        conds.append("exam_id=?")
+        params.append(exam_id)
+    if status:
+        conds.append("status=?")
+        params.append(status)
+    if subject:
+        conds.append("subject=?")
+        params.append(subject)
+    where = " WHERE " + " AND ".join(conds)
+    with _db() as c:
+        return [dict(r) for r in c.execute(
+            f"SELECT * FROM mistakes{where} ORDER BY id", params)]
+
+
+# ================= 薄弱点统计 =================
+
+def weak_points(user_id: int, exam_id: int | None = None,
+                subject: str | None = None) -> list[dict]:
+    """按知识点统计薄弱点：只统计 confirmed 错题。返回 [{knowledge_point, cnt, error_types}]。"""
+    conds, params = ["status='confirmed'", "user_id=?"], [user_id]
+    if exam_id is not None:
+        conds.append("exam_id=?")
+        params.append(exam_id)
+    if subject:
+        conds.append("subject=?")
+        params.append(subject)
+    where = " WHERE " + " AND ".join(conds)
+    with _db() as c:
+        rows = [dict(r) for r in c.execute(
+            f"SELECT knowledge_point, COUNT(*) AS cnt FROM mistakes{where} "
+            f"GROUP BY knowledge_point ORDER BY cnt DESC", params)]
+    return rows
+
+
+# ================= 迁移工具（老数据归属） =================
+
+def migrate_legacy_data(user_id: int) -> dict:
+    """把 user_id=0 的无主老数据归到指定用户。返回各类条数。"""
+    out = {}
+    with _db() as c:
+        for table in ("exams", "scores", "mistakes"):
+            cur = c.execute(f"UPDATE {table} SET user_id=? WHERE user_id=0", (user_id,))
+            out[table] = cur.rowcount
+    return out
+
+
+if __name__ == "__main__":
+    init_db()
+    print("数据库初始化完成：", config.DB_PATH)
+    print("表：users / sessions / sms_codes / exams / scores / mistakes / user_settings")

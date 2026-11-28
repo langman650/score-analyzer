@@ -1,0 +1,590 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>小启程 · 成绩分析</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='%236366f1'/><stop offset='1' stop-color='%238b5cf6'/></linearGradient></defs><rect width='100' height='100' rx='24' fill='url(%23g)'/><text x='50' y='68' font-size='52' text-anchor='middle'>🚀</text></svg>">
+<script src="/static/chart.umd.min.js?v=20261126"></script>
+<style>
+:root{
+  --bg:#f6f7ff; --card:#fff; --line:#e7e8f5; --text:#23264a; --muted:#7b7fa8;
+  --primary:#6366f1; --primary-2:#8b5cf6; --accent:#f59e0b; --red:#ef4444;
+  --green:#10b981; --amber:#f59e0b;
+  --radius:16px;
+  --shadow:0 4px 16px rgba(99,102,241,.08);
+  --shadow-lg:0 12px 32px rgba(99,102,241,.16);
+}
+*{box-sizing:border-box}
+body{margin:0;font-family:-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  background:var(--bg);color:var(--text);}
+header{padding:14px 24px;background:var(--card);border-bottom:1px solid var(--line);
+  display:flex;align-items:center;gap:16px;flex-wrap:wrap;box-shadow:0 2px 10px rgba(99,102,241,.06);}
+header h1{font-size:19px;margin:0;display:flex;align-items:center;gap:10px;font-weight:700;}
+.brand-logo{width:34px;height:34px;border-radius:10px;flex:none;
+  background:linear-gradient(135deg,var(--primary),var(--primary-2));
+  display:flex;align-items:center;justify-content:center;font-size:18px;
+  box-shadow:0 4px 10px rgba(99,102,241,.35);}
+.brand-name{background:linear-gradient(135deg,var(--primary),var(--primary-2));
+  -webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;}
+.brand-sub{font-size:12px;color:var(--muted);font-weight:400;
+  -webkit-text-fill-color:var(--muted);margin-left:2px;}
+.tabs{display:flex;gap:8px;margin-left:auto;flex-wrap:wrap;}
+.tabs button{border:1px solid var(--line);background:var(--card);color:var(--muted);
+  padding:8px 16px;border-radius:999px;cursor:pointer;font-size:14px;font-weight:500;
+  transition:.15s;}
+.tabs button:hover{color:var(--primary);border-color:var(--primary);}
+.tabs button.active{background:linear-gradient(135deg,var(--primary),var(--primary-2));
+  color:#fff;border-color:transparent;box-shadow:0 4px 12px rgba(99,102,241,.35);}
+main{max-width:1200px;margin:0 auto;padding:24px;}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
+  padding:22px;margin-bottom:20px;box-shadow:var(--shadow);}
+.card h2{font-size:17px;margin:0 0 12px;font-weight:700;}
+.hint{color:var(--muted);font-size:13px;margin-top:8px;}
+.row{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:8px 0;}
+label{font-size:14px;color:var(--muted);}
+input,select{border:1px solid var(--line);border-radius:10px;padding:9px 12px;font-size:14px;
+  transition:.15s;background:#fff;}
+input:focus,select:focus{outline:none;border-color:var(--primary);
+  box-shadow:0 0 0 3px rgba(99,102,241,.15);}
+button.primary{background:linear-gradient(135deg,var(--primary),var(--primary-2));color:#fff;
+  border:none;padding:10px 20px;border-radius:999px;cursor:pointer;font-size:14px;font-weight:600;
+  box-shadow:0 4px 12px rgba(99,102,241,.3);transition:.15s;}
+button.primary:hover{transform:translateY(-1px);box-shadow:0 6px 16px rgba(99,102,241,.4);}
+button.primary:disabled{opacity:.5;cursor:not-allowed;transform:none;}
+button.ghost{background:#fff;border:1px solid var(--line);padding:9px 16px;
+  border-radius:999px;cursor:pointer;font-size:13px;transition:.15s;}
+button.ghost:hover{border-color:var(--primary);color:var(--primary);}
+table{width:100%;border-collapse:collapse;font-size:14px;}
+th,td{border:1px solid var(--line);padding:8px 10px;text-align:left;}
+th{background:#f4f5fd;color:var(--muted);font-weight:600;}
+/* textarea 随内容自动撑高（JS 量 scrollHeight），右下角还能双向拖：
+   上下拖 = 加高这一格；左右拖 = 加宽对应的整列（由 JS 换算成 col 宽度，
+   表格随之横向滚动，不会盖住右边「正确答案」「删除」两列）。 */
+#mistake-table textarea.autosize{width:100%;min-width:0;min-height:34px;border:1px solid var(--line);
+  border-radius:6px;padding:6px 8px;font-size:13px;font-family:inherit;resize:both;overflow:auto;
+  box-sizing:border-box;line-height:1.5;white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere;}
+/* 拖动过程中（聚焦态）浮到上层，避免被相邻单元格压住 */
+#mistake-table textarea.autosize:focus{position:relative;z-index:6;background:#fff;
+  box-shadow:0 6px 18px rgba(15,23,42,.16);}
+/* 列宽由 colgroup 控制（table-layout:fixed）：宽度随容器自适应，窄屏才横向滚动，
+   避免右侧「删除」列被推出屏幕。 */
+#mistake-table{width:100%;min-width:960px;table-layout:fixed;}
+#mistake-table .check-cell{width:32px;text-align:center;}
+#mistake-table input[type="checkbox"]{width:16px;height:16px;cursor:pointer;}
+/* 操作列固定在右侧，横向滚动时「删除」不会被滑走；
+   加一道左侧阴影，提示它是浮在内容之上的操作条，而不是把右边文字压掉 */
+#mistake-table th:last-child,#mistake-table td:last-child{
+  position:sticky;right:0;background:var(--card);text-align:center;padding:6px 4px;z-index:2;
+  box-shadow:-8px 0 10px -8px rgba(15,23,42,.3);}
+#mistake-table th:last-child{background:#f9fafb;}
+#mistake-table td:last-child button{padding:6px 8px;font-size:13px;}
+.tag{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12px;margin-left:6px;}
+.tag.red{background:#fee2e2;color:var(--red);}
+.tag.green{background:#d1fae5;color:#059669;}
+.tag.amber{background:#fef3c7;color:var(--amber);}
+.tag.gray{background:#f3f4f6;color:var(--muted);}
+.drop{border:2px dashed #c7c9e8;border-radius:var(--radius);padding:32px;
+  text-align:center;color:var(--muted);cursor:pointer;transition:.15s;background:#fbfbff;}
+.drop:hover,.drop.dragover{border-color:var(--primary);color:var(--primary);
+  background:#f5f5ff;}
+.drop img{max-width:100%;max-height:260px;border-radius:8px;margin-top:12px;}
+.preview-list{display:flex;flex-wrap:wrap;gap:10px;justify-content:center;margin-top:14px;}
+.preview-item{position:relative;display:inline-block;}
+.preview-item img{max-width:140px;max-height:160px;border-radius:8px;border:1px solid var(--line);display:block;margin:0;}
+.preview-item .rm{position:absolute;top:-8px;right:-8px;width:22px;height:22px;border-radius:50%;
+  background:var(--red);color:#fff;border:none;font-size:14px;line-height:20px;text-align:center;
+  cursor:pointer;padding:0;box-shadow:0 1px 3px rgba(0,0,0,.3);}
+.preview-item .rm:hover{background:#b91c1c;}
+.preview-count{font-size:12px;color:var(--muted);margin-top:6px;}
+.drop-status{margin-top:12px;padding:10px 14px;border-radius:12px;font-size:13px;text-align:center;}
+.drop-status.loading{background:#eef0ff;color:var(--primary);}
+.drop-status.ok{background:#ecfdf5;color:#059669;}
+.drop-status.err{background:#fef2f2;color:var(--red);}
+canvas{max-width:100%;}
+.alert-list{font-size:13px;color:var(--red);}
+.empty-state{padding:28px 20px;text-align:center;color:var(--muted);font-size:13px;
+  border:1px dashed var(--muted);border-radius:8px;margin:12px 0;opacity:.85;}
+.exam-block{margin-bottom:18px}
+.exam-head{display:flex;align-items:center;gap:10px;margin:10px 0 6px;flex-wrap:wrap}
+.exam-head .hint{margin:0}
+.exam-head button{margin-left:auto}
+.thumb-box{margin-top:6px;max-width:260px}
+.thumb-box img{width:100%;border:1px solid var(--border,#e5e7eb);border-radius:8px;display:block}
+.exam-thumb{width:64px;height:64px;object-fit:cover;border:1px solid var(--border,#e5e7eb);border-radius:6px;cursor:pointer;flex-shrink:0}
+input.need-fill{border-color:#f59e0b;box-shadow:0 0 0 2px rgba(245,158,11,.18)}
+.hidden{display:none !important;}
+.weak-bar{display:flex;align-items:center;gap:10px;margin:8px 0;}
+.weak-bar .name{width:140px;font-size:14px;}
+.weak-bar .track{flex:1;background:#f3f4f6;border-radius:6px;height:20px;overflow:hidden;}
+.weak-bar .fill{height:100%;background:var(--primary);border-radius:6px;}
+.weak-bar .cnt{width:40px;text-align:right;font-size:13px;color:var(--muted);}
+/* 薄弱点条目可点击下钻：hover 高亮 + 右侧箭头提示 */
+.weak-bar.weak-clickable{cursor:pointer;padding:6px 10px;margin:4px -10px;border-radius:10px;transition:.15s;}
+.weak-bar.weak-clickable:hover{background:#f1f2ff;}
+.weak-bar.weak-clickable .chevron{flex:none;width:20px;text-align:center;color:var(--muted);
+  font-size:18px;line-height:1;transform:translateY(-1px);}
+.weak-bar.weak-clickable:hover .chevron{color:var(--primary);}
+
+/* ---- 账号区：头像 + 下拉菜单 ---- */
+.user-area{position:relative;display:flex;align-items:center;margin-left:8px;}
+.avatar-btn{display:flex;align-items:center;gap:8px;background:#fff;border:1px solid var(--line);
+  border-radius:999px;padding:4px 12px 4px 4px;cursor:pointer;font-size:14px;color:var(--text);}
+.avatar-btn:hover{border-color:var(--primary);}
+.avatar-btn[aria-expanded="true"]{border-color:var(--primary);}
+.avatar{width:30px;height:30px;border-radius:50%;
+  background:linear-gradient(135deg,var(--primary),var(--primary-2));color:#fff;
+  display:flex;align-items:center;justify-content:center;font-size:14px;font-weight:600;flex:none;}
+.avatar-btn .nick{font-size:14px;color:var(--text);font-weight:600;max-width:120px;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.avatar-btn .caret{color:var(--muted);font-size:10px;}
+.user-menu{position:absolute;top:calc(100% + 8px);right:0;min-width:224px;background:#fff;
+  border:1px solid var(--line);border-radius:12px;box-shadow:0 12px 28px rgba(15,23,42,.12);
+  padding:6px;z-index:40;}
+.menu-head{padding:10px 12px;border-bottom:1px solid var(--line);margin-bottom:6px;}
+.menu-name{font-weight:600;font-size:14px;}
+.menu-sub{font-size:12px;color:var(--muted);margin-top:3px;}
+.menu-item{display:block;width:100%;text-align:left;background:none;border:none;padding:9px 12px;
+  border-radius:8px;font-size:14px;color:var(--text);cursor:pointer;}
+.menu-item:hover{background:#f3f4f6;}
+.menu-item.danger{color:var(--red);}
+.menu-item.danger:hover{background:#fef2f2;}
+.guest-area{display:flex;align-items:center;margin-left:8px;}
+/* 未登录时只保留成绩曲线这一页，其余操作入口都藏起来 */
+body.guest #card-upload,body.guest #card-exams{display:none;}
+
+/* ---- 登录/注册/重置 浮层 ---- */
+.auth-gate{position:fixed;inset:0;background:rgba(17,24,39,.45);display:flex;
+  align-items:center;justify-content:center;padding:20px;z-index:50;}
+.auth-box{background:var(--card);border-radius:16px;padding:26px;width:100%;max-width:400px;
+  box-shadow:0 20px 50px rgba(0,0,0,.15);position:relative;}
+.auth-close{position:absolute;top:12px;right:12px;width:30px;height:30px;border:none;
+  background:none;color:var(--muted);font-size:22px;line-height:1;cursor:pointer;border-radius:8px;}
+.auth-close:hover{background:#f3f4f6;color:var(--text);}
+.auth-box h2{margin:0 0 4px;font-size:20px;}
+.auth-box .sub{color:var(--muted);font-size:13px;margin-bottom:16px;}
+.auth-switch{display:flex;gap:6px;margin-bottom:16px;background:#f4f5fd;padding:4px;border-radius:12px;}
+.auth-switch button{flex:1;border:none;background:transparent;color:var(--muted);
+  padding:8px;border-radius:9px;cursor:pointer;font-size:13px;font-weight:500;transition:.15s;}
+.auth-switch button.active{background:linear-gradient(135deg,var(--primary),var(--primary-2));
+  color:#fff;box-shadow:0 3px 10px rgba(99,102,241,.3);}
+.auth-box .field{margin-bottom:12px;}
+.auth-box .field label{display:block;margin-bottom:6px;}
+.auth-box .field input{width:100%;}
+.auth-box .pwd-hint{color:var(--muted);font-size:12px;margin-top:4px;}
+.auth-box .code-row{display:flex;gap:8px;}
+.auth-box .code-row input{flex:1;}
+.auth-box .code-row button{white-space:nowrap;}
+.auth-msg{font-size:13px;margin:10px 0;min-height:18px;}
+.auth-msg.err{color:var(--red);}
+.auth-msg.ok{color:var(--green);}
+.auth-foot{font-size:12px;color:var(--muted);margin-top:14px;line-height:1.6;}
+
+/* ---- 已入库错题：操作列（详情 / 删） ---- */
+#mistake-list table th:last-child,#mistake-list table td:last-child{text-align:center;white-space:nowrap;}
+#mistake-list table td:last-child button{margin:0 2px;}
+
+/* ---- 错题详情弹窗：复习用，摊开题目 / 你的答案 / 正确答案 / 解题过程 ---- */
+.detail-gate{position:fixed;inset:0;background:rgba(17,24,39,.45);display:flex;
+  align-items:center;justify-content:center;padding:20px;z-index:70;}
+.detail-box{background:var(--card);border-radius:16px;width:100%;max-width:900px;max-height:88vh;
+  display:flex;flex-direction:column;box-shadow:0 20px 50px rgba(0,0,0,.18);position:relative;}
+.detail-head{padding:20px 56px 14px 24px;border-bottom:1px solid var(--line);flex:none;}
+.detail-head h2{margin:0;font-size:17px;line-height:1.4;color:var(--text);}
+.detail-head .auth-close{top:14px;right:14px;}
+.detail-tags{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;}
+.detail-tag{font-size:12px;border-radius:999px;padding:3px 10px;background:#f3f4f6;color:var(--muted);}
+.detail-tag.warn{background:#fffbeb;color:var(--amber);}
+.detail-tag.info{background:#eff6ff;color:var(--primary);}
+.detail-body{padding:18px 24px;overflow:auto;flex:1 1 auto;}
+.detail-sec{margin-bottom:18px;}
+.detail-sec:last-child{margin-bottom:0;}
+.detail-sec h3,.detail-qa h3{font-size:13px;color:var(--muted);font-weight:600;margin:0 0 8px;}
+.detail-pre{margin:0;white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere;
+  font-family:inherit;font-size:14px;line-height:1.75;border:1px solid var(--line);
+  border-radius:10px;padding:12px 14px;background:#f9fafb;color:var(--text);}
+.detail-pre.plain{background:#fff;}
+.detail-pre.wrong{background:#fef2f2;border-color:#fecaca;}
+.detail-pre.right{background:#f0fdf4;border-color:#bbf7d0;}
+.detail-pre.empty{color:var(--muted);font-size:13px;}
+/* V2：AI 补写解题过程 */
+.ai-badge{font-size:11px;font-weight:500;color:var(--amber);background:#fffbeb;
+  border:1px solid #fde68a;border-radius:999px;padding:2px 8px;margin-left:6px;vertical-align:1px;}
+.detail-pre.ai{background:#fffdf5;border-color:#fde68a;}
+.ai-actions{margin-top:10px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;}
+.ai-actions button:disabled{opacity:.6;cursor:not-allowed;}
+/* 管理员查看意见建议 */
+.suggest-item{border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:10px;background:#fff;}
+.suggest-item:last-child{margin-bottom:0;}
+.suggest-meta{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px;}
+.suggest-meta b{font-size:14px;}
+.suggest-meta .t{color:var(--muted);font-size:12px;}
+.suggest-meta .phone{color:var(--muted);font-size:12px;}
+.suggest-content{font-size:14px;line-height:1.6;white-space:pre-wrap;word-break:break-word;}
+.detail-qa{display:grid;grid-template-columns:1fr 1fr;gap:12px;}
+.detail-foot{padding:12px 24px;border-top:1px solid var(--line);display:flex;align-items:center;
+  gap:12px;flex:none;}
+.detail-foot .hint{margin:0;flex:1;line-height:1.5;}
+/* 知识点错题列表：每题一张小卡片，可点「详情」展开完整错题 */
+.weak-q-item{border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin-bottom:10px;
+  background:#fff;display:flex;align-items:flex-start;gap:12px;transition:.15s;}
+.weak-q-item:hover{border-color:var(--primary);box-shadow:0 4px 12px rgba(99,102,241,.1);}
+.weak-q-item .qi-main{flex:1;min-width:0;}
+.weak-q-item .qi-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;}
+.weak-q-item .qi-head b{font-size:13px;color:var(--primary);}
+.weak-q-item .qi-head .qi-subject{font-size:12px;color:var(--muted);}
+.weak-q-item .qi-text{font-size:14px;line-height:1.6;color:var(--text);
+  white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere;}
+.weak-q-item .qi-btn{flex:none;align-self:center;}
+@media (max-width:720px){
+  .detail-qa{grid-template-columns:1fr;}
+  .detail-box{max-height:92vh;}
+  .detail-head{padding:16px 48px 12px 16px;}
+  .detail-body{padding:14px 16px;}
+  .detail-foot{padding:10px 16px;}
+}
+
+/* ---- 报告导出（PDF）：屏幕隐藏，打印时只显示报告 ---- */
+#report-pdf{display:none;}
+@media print{
+  body{background:#fff;}
+  header,main,#suggest-card,#js-error-banner,.auth-gate,.detail-gate{display:none !important;}
+  #report-pdf{display:block !important;}
+  #report-pdf .rp-chart{max-height:420px;}
+  @page{margin:16mm;}
+}
+#report-pdf{color:#1f2937;font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;}
+#report-pdf .rp-head{border-bottom:2px solid #2563eb;padding-bottom:14px;margin-bottom:18px;}
+#report-pdf .rp-head h1{font-size:22px;margin:0 0 6px;}
+#report-pdf .rp-head .rp-sub{font-size:13px;color:#6b7280;line-height:1.6;}
+#report-pdf .rp-chart{width:100%;margin:0 0 18px;border:1px solid #e5e7eb;border-radius:8px;}
+#report-pdf h2{font-size:16px;margin:22px 0 10px;padding-left:8px;border-left:4px solid #2563eb;}
+#report-pdf table{width:100%;border-collapse:collapse;font-size:13px;margin-bottom:8px;}
+#report-pdf th,#report-pdf td{border:1px solid #d1d5db;padding:7px 9px;text-align:left;}
+#report-pdf th{background:#f3f4f6;font-weight:600;}
+#report-pdf .rp-alert{background:#fef2f2;border:1px solid #fecaca;color:#dc2626;
+  border-radius:8px;padding:10px 14px;font-size:13px;line-height:1.7;margin-bottom:8px;}
+#report-pdf .rp-alert b{color:#b91c1c;}
+#report-pdf .rp-weak{border:1px solid #e5e7eb;border-radius:8px;padding:6px 14px;margin-bottom:8px;}
+#report-pdf .rp-weak .wp-row{display:flex;align-items:center;gap:12px;padding:6px 0;border-bottom:1px dashed #eee;font-size:13px;}
+#report-pdf .rp-weak .wp-row:last-child{border-bottom:none;}
+#report-pdf .rp-weak .wp-name{width:180px;font-weight:500;}
+#report-pdf .rp-weak .wp-track{flex:1;background:#f3f4f6;border-radius:5px;height:14px;overflow:hidden;}
+#report-pdf .rp-weak .wp-fill{height:100%;background:#2563eb;border-radius:5px;}
+#report-pdf .rp-weak .wp-cnt{width:48px;text-align:right;color:#6b7280;}
+#report-pdf .rp-foot{margin-top:24px;padding-top:12px;border-top:1px solid #e5e7eb;
+  font-size:11px;color:#9ca3af;text-align:center;}
+#report-pdf .rp-empty{color:#6b7280;font-size:13px;padding:10px 0;}
+</style>
+</head>
+<body class="guest">
+<header>
+  <h1><span class="brand-logo">🚀</span><span class="brand-name">小启程</span><span class="brand-sub">成绩分析</span></h1>
+  <div class="tabs">
+    <button data-tab="curve" class="active">成绩曲线</button>
+    <button data-tab="mistake">错题整理</button>
+    <button data-tab="weak">薄弱点</button>
+    <button data-tab="admin" id="tab-admin-btn" class="hidden">用户管理</button>
+  </div>
+  <!-- 已登录：头像 + 下拉菜单（昵称/手机号、改昵称、改密码、退出登录） -->
+  <div class="user-area hidden" id="user-area">
+    <button class="avatar-btn" id="avatar-btn" aria-haspopup="menu" aria-expanded="false">
+      <span class="avatar" id="avatar-initial">·</span>
+      <span class="nick" id="user-nick"></span>
+      <span class="caret">▾</span>
+    </button>
+    <div class="user-menu hidden" id="user-menu">
+      <div class="menu-head">
+        <div class="menu-name" id="menu-nick"></div>
+        <div class="menu-sub" id="menu-phone"></div>
+      </div>
+      <button class="menu-item" id="btn-nickname">修改昵称</button>
+      <button class="menu-item" id="btn-change-pw">修改密码</button>
+      <button class="menu-item danger" id="btn-logout">退出登录</button>
+    </div>
+  </div>
+  <!-- 未登录：只留一个登录入口，不弹窗 -->
+  <div class="guest-area hidden" id="guest-area">
+    <button class="primary" id="btn-login-open">登录 / 注册</button>
+  </div>
+</header>
+
+<!-- 登录 / 注册 / 重置密码 -->
+<div class="auth-gate" id="auth-gate">
+  <div class="auth-box">
+    <button class="auth-close" id="auth-close" type="button" aria-label="关闭登录框">×</button>
+    <h2 id="auth-title">登录</h2>
+    <div class="sub">一个账号 = 一个孩子，成绩和错题只有你自己能看到</div>
+    <div class="auth-switch">
+      <button data-mode="login" class="active">登录</button>
+      <button data-mode="register" id="auth-tab-register">注册</button>
+      <button data-mode="reset">重置密码</button>
+    </div>
+
+    <!-- 登录 -->
+    <form id="form-login">
+      <div class="field"><label>手机号</label><input id="login-phone" inputmode="numeric" maxlength="11" placeholder="11 位手机号"></div>
+      <div class="field"><label>密码</label><input id="login-password" type="password" placeholder="密码"></div>
+      <button class="primary" type="submit" style="width:100%">登录</button>
+    </form>
+
+    <!-- 注册 -->
+    <form id="form-register" class="hidden">
+      <div class="field"><label>手机号</label><input id="reg-phone" inputmode="numeric" maxlength="11" placeholder="11 位手机号"></div>
+      <div class="field"><label>昵称</label><input id="reg-nickname" maxlength="20" placeholder="显示用，如「小明」"></div>
+      <div class="field"><label>密码</label><input id="reg-password" type="password" placeholder="设置密码">
+        <div class="pwd-hint">密码至少 8 位，需包含字母和数字</div></div>
+      <div class="field"><label>短信验证码</label>
+        <div class="code-row">
+          <input id="reg-code" inputmode="numeric" maxlength="6" placeholder="6 位数字">
+          <button class="ghost" type="button" id="reg-send">获取验证码</button>
+        </div></div>
+      <button class="primary" type="submit" style="width:100%">注册</button>
+    </form>
+
+    <!-- 重置密码 -->
+    <form id="form-reset" class="hidden">
+      <div class="field"><label>手机号</label><input id="reset-phone" inputmode="numeric" maxlength="11" placeholder="注册时的手机号"></div>
+      <div class="field" id="reset-code-field">
+        <label>短信验证码</label>
+        <div class="code-row">
+          <input id="reset-code" inputmode="numeric" maxlength="6" placeholder="6 位数字">
+          <button class="ghost" type="button" id="reset-send">获取验证码</button>
+        </div>
+      </div>
+      <div class="field"><label>新密码</label><input id="reset-password" type="password" placeholder="设置新密码">
+        <div class="pwd-hint">密码至少 8 位，需包含字母和数字；重置后旧密码立即失效</div></div>
+      <button class="primary" type="submit" style="width:100%">重置密码</button>
+    </form>
+
+    <div class="auth-msg" id="auth-msg"></div>
+    <button class="ghost" type="button" id="auth-cancel" style="width:100%">取消，先不登录</button>
+    <div class="auth-foot" id="auth-foot">忘记密码？手机号收验证码即可重置密码，旧密码立即失效。</div>
+  </div>
+</div>
+
+<!-- 改密码弹窗 -->
+<div class="auth-gate hidden" id="pw-modal" style="z-index:60">
+  <div class="auth-box">
+    <h2>修改密码</h2>
+    <div class="sub">旧密码验证通过后设置新密码</div>
+    <div class="field"><label>旧密码</label><input id="pw-old" type="password"></div>
+    <div class="field"><label>新密码</label><input id="pw-new" type="password">
+      <div class="pwd-hint">密码至少 8 位，需包含字母和数字</div></div>
+    <div class="auth-msg" id="pw-msg"></div>
+    <div class="row" style="justify-content:flex-end">
+      <button class="ghost" id="pw-cancel">取消</button>
+      <button class="primary" id="pw-save">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- 改昵称弹窗 -->
+<div class="auth-gate hidden" id="nick-modal" style="z-index:60">
+  <div class="auth-box">
+    <button class="auth-close" id="nick-close" type="button" aria-label="关闭">×</button>
+    <h2>修改昵称</h2>
+    <div class="sub">昵称只用于显示（曲线标题、错题抬头），不影响登录</div>
+    <div class="field"><label>新昵称</label><input id="nick-input" maxlength="20" placeholder="如「小晓」"></div>
+    <div class="auth-msg" id="nick-msg"></div>
+    <div class="row" style="justify-content:flex-end">
+      <button class="ghost" id="nick-cancel">取消</button>
+      <button class="primary" id="nick-save">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- 知识点错题列表弹窗：点薄弱点条目，列出该知识点下的原题，再点「详情」看完整错题 -->
+<div class="detail-gate hidden" id="weak-detail" style="z-index:65">
+  <div class="detail-box" role="dialog" aria-modal="true" aria-labelledby="weak-detail-title">
+    <div class="detail-head">
+      <div>
+        <h2 id="weak-detail-title">错题列表</h2>
+        <div class="detail-tags" id="weak-detail-tags"></div>
+      </div>
+      <button class="auth-close" id="weak-detail-close" type="button" aria-label="关闭">×</button>
+    </div>
+    <div class="detail-body" id="weak-detail-body"></div>
+    <div class="detail-foot">
+      <span class="hint">点击每题的「详情」可查看题目、你的答案、正确答案与解题过程。</span>
+      <button class="primary" id="weak-detail-ok" type="button">知道了</button>
+    </div>
+  </div>
+</div>
+
+<!-- 错题详情弹窗：点「详情」复习题目 / 你的答案 / 正确答案 / 解题过程 -->
+<div class="detail-gate hidden" id="mistake-detail">
+  <div class="detail-box" role="dialog" aria-modal="true" aria-labelledby="detail-title">
+    <div class="detail-head">
+      <div>
+        <h2 id="detail-title">错题详情</h2>
+        <div class="detail-tags" id="detail-tags"></div>
+      </div>
+      <button class="auth-close" id="detail-close" type="button" aria-label="关闭">×</button>
+    </div>
+    <div class="detail-body" id="detail-body"></div>
+    <div class="detail-foot">
+      <span class="hint">答案与解题过程来自入库记录，复习时以老师讲评为准。</span>
+      <button class="primary" id="detail-ok" type="button">知道了</button>
+    </div>
+  </div>
+</div>
+
+<main>
+  <div class="card hidden" id="vision-notice" style="border-color:var(--amber);color:var(--amber)"></div>
+  <!-- 成绩曲线 -->
+  <section id="tab-curve">
+    <div class="card" id="card-upload">
+      <h2>上传成绩表照片</h2>
+      <div class="drop" id="score-drop">点击或拖入成绩表照片<br>
+        <span class="hint">拍成绩/排名表，自动识别考试名、科目、分数、满分、名次（最多 5 张）</span>
+        <div class="preview-list" id="score-previews"></div>
+      </div>
+      <input type="file" id="score-file" accept="image/*" multiple class="hidden">
+      <div id="score-extract-result" class="hidden">
+        <h2>识别结果（确认/修改后入库）</h2>
+        <div class="row">
+          <label>考试名</label><input id="exam-name">
+          <label>考试日期</label><input id="exam-date" type="date">
+        </div>
+        <div class="hint hidden" id="exam-date-tip">照片里没有日期信息，请手动补填考试日期（留空会记为「未填日期」）。</div>
+        <div id="score-thumb-wrap" class="hidden" style="margin-top:10px">
+          <span class="hint">照片（已压缩留存）</span>
+          <div class="thumb-box"><img id="score-thumb" alt="成绩单缩略图"></div>
+        </div>
+        <table id="score-table">
+          <thead><tr><th>科目</th><th>分数</th><th>满分</th><th>名次</th><th>排名总人数</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <div class="row" style="margin-top:12px">
+          <button class="primary" id="score-save">确认入库</button>
+          <button class="ghost" id="score-cancel">放弃</button>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <h2 id="curve-title">成绩曲线 <span class="hint">（双轴：绝对分 + 得分率＝得分÷满分，两条红色警戒线）</span></h2>
+      <div class="row">
+        <label>科目</label><select id="curve-subject"></select>
+        <button class="ghost" id="curve-export" style="margin-left:auto" type="button">导出 PDF 报告</button>
+      </div>
+      <canvas id="curve-chart"></canvas>
+      <div class="hint hidden" id="curve-note"></div>
+      <div class="empty-state hidden" id="curve-empty"></div>
+      <div class="alert-list" id="curve-alerts"></div>
+    </div>
+    <div class="card" id="card-exams">
+      <h2>我的考试 <span class="hint">（录错了可以改分，或整场删除）</span></h2>
+      <div id="exam-list"></div>
+    </div>
+  </section>
+
+  <!-- 错题整理 -->
+  <section id="tab-mistake" class="hidden">
+    <div class="card">
+      <h2 id="mistake-title">错题整理</h2>
+      <div class="drop" id="mistake-drop">点击或拖入试卷照片<br>
+        <span class="hint">自动提取错题：题号、题目、你的答案、错因、知识点（最多 5 张）<br>
+          要拍整页试卷，题目和你在卷面上的作答都要在画面里（只截分数条/表头识别不出错题）</span>
+        <div class="preview-list" id="mistake-previews"></div>
+      </div>
+      <input type="file" id="mistake-file" accept="image/*" multiple class="hidden">
+      <div id="mistake-result-msg" class="drop-status err hidden"></div>
+      <div id="mistake-extract-result" class="hidden">
+        <h2>提取到的错题（勾选要入库的，逐条核对后入库）</h2>
+        <div class="row">
+          <label>所属考试</label><select id="mistake-exam"></select>
+          <label>科目</label><input id="mistake-subject" placeholder="如 数学">
+          <label style="margin-left:auto;font-size:13px;color:var(--muted)">勾选要入库的错题，取消勾选则跳过</label>
+        </div>
+        <div style="overflow-x:auto;">
+        <table id="mistake-table">
+          <colgroup>
+            <col style="width:32px">   <!-- 复选框 -->
+            <col style="width:56px">   <!-- 题号 -->
+            <col style="width:17%">    <!-- 题目 -->
+            <col style="width:9%">     <!-- 你的答案 -->
+            <col style="width:104px">  <!-- 错因 -->
+            <col style="width:13%">    <!-- 知识点 -->
+            <col style="width:13%">    <!-- 正确答案 -->
+            <col style="width:22%">    <!-- 解题过程 -->
+            <col style="width:54px">   <!-- 删除 -->
+          </colgroup>
+          <thead><tr><th><input type="checkbox" id="mistake-check-all" checked></th><th>题号</th><th>题目</th><th>你的答案</th><th>错因</th><th>知识点</th><th>正确答案</th><th>解题过程</th><th>操作</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        </div>
+        <div class="row hidden" id="mistake-col-tools" style="margin:6px 0 0">
+          <button class="ghost" id="mistake-col-reset" type="button">恢复默认列宽</button>
+          <span class="hint" style="margin:0">已手动调整列宽；继续拖输入框右下角可上下调高、左右调宽（左右会加宽整列）</span>
+        </div>
+        <div class="row" style="margin-top:12px">
+          <button class="primary" id="mistake-save">确认入库</button>
+          <button class="ghost" id="mistake-cancel">放弃</button>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>已入库错题</h2>
+      <div id="mistake-list" class="hint">暂无</div>
+    </div>
+  </section>
+
+  <!-- 薄弱点 -->
+  <section id="tab-weak" class="hidden">
+    <div class="card">
+      <h2 id="weak-title">薄弱点统计 <span class="hint">（按知识点汇总已确认错题）</span></h2>
+      <div class="row"><label>科目</label><select id="weak-subject"><option value="">全部</option></select></div>
+      <div id="weak-list"></div>
+    </div>
+  </section>
+
+  <!-- 用户管理（仅管理员可见） -->
+  <section id="tab-admin" class="hidden">
+    <div class="card">
+      <h2>用户管理</h2>
+      <div class="row">
+        <label>新建用户</label>
+        <input id="admin-new-phone" inputmode="numeric" maxlength="11" placeholder="手机号">
+        <input id="admin-new-nickname" maxlength="20" placeholder="昵称，如「小明」">
+        <input id="admin-new-password" type="text" placeholder="初始密码">
+        <button class="primary" id="admin-create-btn">创建账号</button>
+      </div>
+      <div class="auth-msg" id="admin-msg"></div>
+      <div class="hint">新建的账号用「手机号 + 初始密码」登录；建议把初始密码私下告知家长，登录后自行改密码。</div>
+    </div>
+    <div class="card">
+      <h2>全部用户</h2>
+      <div style="overflow-x:auto;">
+      <table id="admin-user-table">
+        <thead><tr><th>ID</th><th>手机号</th><th>昵称</th><th>注册时间</th><th>登录次数</th><th>身份</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      </div>
+    </div>
+    <div class="card">
+      <h2>家长意见建议</h2>
+      <div class="hint" style="margin:0 0 10px;">家长在页面底部「意见和建议」里提交的内容会汇总到这里（最新在前）</div>
+      <button class="ghost" id="admin-suggest-refresh" type="button">刷新</button>
+      <div id="admin-suggest-list" class="hint" style="margin-top:10px;">加载中…</div>
+    </div>
+  </section>
+</main>
+
+<!-- 意见和建议：收集用户需求的渠道 -->
+<div class="card" id="suggest-card" style="max-width:960px;margin:0 auto 24px;">
+  <h2>💡 意见和建议</h2>
+  <div class="hint" style="margin:0 0 10px;">觉得哪里不好用、想要什么新功能，都可以写在这里告诉我们</div>
+  <textarea id="suggest-input" rows="3" placeholder="写下您的想法…" style="width:100%;border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:14px;font-family:inherit;box-sizing:border-box;resize:vertical;"></textarea>
+  <div class="row" style="margin-top:10px">
+    <button class="primary" id="suggest-save">提交意见</button>
+    <span class="auth-msg" id="suggest-msg"></span>
+  </div>
+</div>
+
+<!-- 报告导出（PDF）：屏幕隐藏，打印时填充内容 -->
+<div id="report-pdf"></div>
+
+<script src="/static/app.js?v=20261128n"></script>
+</body>
+</html>

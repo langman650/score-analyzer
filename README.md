@@ -1,0 +1,180 @@
+# 小启程 · 成绩分析
+
+给儿子用 + 家长群小范围分享。**一个账号 = 一个孩子**：每个用户只能看到自己的成绩、错题、照片，看不到别人的。
+
+本地开发版跑 `127.0.0.1:8765`（默认本机 Ollama 视觉模型）；云端版独立部署在 `/opt/score-analyzer/`，走云端视觉 API，详见文末「云端部署」。
+
+## 功能
+
+- **功能一：考试成绩曲线** — 拍成绩表照片 → 多模态提取（考试名/科目/分数/满分/名次/排名口径）→ 双轴曲线（绝对分 + 得分率），两条红色警戒线：得分率 < 50%、名次跌出前 N 名（N 可配）。
+- **功能二：错题整理 V1** — 拍试卷 → 提取错题（题号/题目/学生答案）→ 错因归类（计算错误/概念不清/审题失误/空白）→ 按知识点统计薄弱点。提取结果可在「已入库错题」里复核、点「详情」看题目/你的答案/正确答案/解题过程（复习用）、删除。
+- **功能三：用户管理** — 手机号 = 唯一账号，注册 / 登录 / 改密码 / 重置密码 / 改昵称，全部业务数据按用户隔离。
+- **管理员查看意见建议** — 家长在页面底部「意见和建议」提交的内容，管理员登录后在「用户管理」tab 的「家长意见建议」卡片查看（最新在前），`GET /api/admin/suggests`（仅管理员）。否则意见只是单向留言。
+- **功能二 V2：AI 补写解题过程** — 详情页里，凡「解题过程」为空的错题，可点「AI 生成解题过程」：用题目原文调文本模型补写「正确答案 + 分步解题过程」，结果显著标注「AI 生成，请核对」，单独存 `ai_solution` 字段，**不覆盖**人工确认过的 `solution`。可随时「重新生成」。文本模型走同一套视觉后端：云端用 `SCORE_TEXT_MODEL_API`（默认 `qwen-plus`），本地 Ollama 复用视觉模型。
+- **图片存储（压缩 + 缩略图留存）** — 上传的照片识别后**不保留原图**，用 Pillow 压成缩略图（长边 ≤1080、质量 82、统一 JPEG，单张约 50~400KB）存 `uploads/<uid>/thumb/`，挂到 `exams.image` 字段；识别成功的原图即时删除，失败的原图也删（原因已写日志）。「我的考试」列表和确认页展示缩略图，走鉴权接口 `GET /api/exams/{id}/image` 与 `/api/upload-thumb`（防越权看图、防路径穿越）。启动时兜底清理超过 24h 的 `tmp/` 孤儿图。错题图不保留、只留文字结果。
+
+## 用户管理规则（11/25 定稿）
+
+**账号**
+
+- 手机号 = 唯一账号，登录用手机号 + 密码；`users` 表：`id / phone(唯一索引) / password_hash / nickname / created_at`。
+- 注册：手机号 + 密码 + 昵称。提交先查手机号是否已存在，存在则提示「该手机号已注册，可直接登录或重置密码」，**不创建、不覆盖**。
+- 登录后发 token（7 天有效），后续请求带 `Authorization: Bearer <token>`。
+- 修改密码：已登录状态下验旧密码，通过后设新密码。
+- 昵称：注册时设置、后续可改；只用于显示（曲线标题、错题抬头），**不参与登录和隔离逻辑，身份永远是 user_id**。
+
+**短信验证码（注册 + 重置密码都用）**
+
+- 6 位纯数字，5 分钟有效，验证成功即失效（一个码不能又注册又重置）。
+- 验证码与「手机号 + 用途」绑定：注册的码不能拿去重置密码。
+- 限频：同号 60 秒 1 条、一天 5 条（短信按条扣费，不设限会被恶意刷爆）。
+- 输错 5 次作废，防暴力猜码。
+- 重置密码流程：输入手机号 → 收短信验证码 → 自己设新密码 → **旧密码立即失效、全部会话作废**。验证码只用于验证手机号归属，不是新密码。
+
+**密码复杂度（前后端都验，后端不能省）**
+
+- 只两条：长度 ≥ 8 位 + 必须同时含字母和数字。页面输入框下提示「密码至少 8 位，需包含字母和数字」。
+- 明确不做：特殊符号强制、90 天强制改密、历史密码重复限制。
+
+**数据隔离（安全底线）**
+
+- `exams / scores / mistakes` 全部挂 `user_id`，所有查询强制 `WHERE user_id=?`——漏一条就串数据。
+- `user_settings` 警戒线阈值也按用户隔离。
+- 照片路径按用户分：`uploads/<user_id>/tmp/`，别人的确认页里看不到我的原图。
+- 越权写操作（改/删别人的错题、往别人的考试里写错题）一律 403。
+
+**V1 明确砍掉**：邮箱登录、第三方登录、角色权限体系、管理后台。
+
+## 短信通道 / 重置密码（当前：短信验证码）
+
+注册和重置密码都用短信验证码（`SCORE_SMS_MODE=aliyun`，阿里云「短信认证」真发）：家长在重置页输入手机号 → 收 6 位码 → 自己设新密码。验证码只验证手机号归属，不是新密码；密码哈希不可逆，原密码无法找回，只能重置。一人一码、5 分钟有效、用完即焚、输错 5 次作废、同号 60 秒 1 条 / 一天 5 条。
+
+**全局固定口令已停用**：历史上「口令 + 手机号就能改他人密码」的设计风险太高，代码不再读取 `SCORE_RESET_TOKEN`；线上 `.env` 里留着这行也无效，可删。
+
+**登录防爆破**：同手机号连续输错密码 5 次锁定 15 分钟（按手机号计数，不存在的号也算），返回 429；锁定期内即使密码正确也拒绝；成功登录或密码重置后清零。计数存 `login_attempts` 表，重启服务不丢。
+
+## 云端部署（与 reconcile-agent 完全隔离）
+
+**部署位置**：腾讯云广州 `<服务器公网IP已脱敏>`，独立目录 `/opt/score-analyzer/`，独立 venv、独立 SQLite 库、独立 systemd 服务、独立端口。不碰 `/opt/reconcile-agent`、`reconcile-web.service` 和 80 端口的 Nginx 配置。
+
+| 项 | 新项目（score-analyzer） | 老项目（reconcile-agent） |
+|---|---|---|
+| 代码目录 | `/opt/score-analyzer/` | `/opt/reconcile-agent/` |
+| systemd 服务 | `score-web` | `reconcile-web` |
+| 后端端口 | `127.0.0.1:8766` | `127.0.0.1:8000` |
+| 对外端口 | `8765`（Nginx 独立 server） | `80`（default_server） |
+| 数据库 | `/opt/score-analyzer/data/scores.db` | 老项目自己的库 |
+| 上传目录 | `/opt/score-analyzer/data/uploads/` | — |
+
+**访问地址**：`http://<服务器公网IP已脱敏>:8765/`（**需在腾讯云控制台安全组放行 TCP 8765**，服务器本地防火墙未拦，Nginx 已监听）。
+
+**线上开关**（`/opt/score-analyzer/.env`，权限 600）：
+- `SCORE_REGISTER_ENABLED=true` — 开启自助注册（当前线上）；关闭时前端隐藏注册入口并禁用「获取验证码」按钮，注册接口返回 403，但**重置密码的验证码仍可用**。
+- `SCORE_SMS_MODE=aliyun` — 阿里云短信认证真发验证码；`disabled` 会同时关掉注册和重置密码，谨慎使用。
+- 重置密码不再需要口令：`SCORE_RESET_TOKEN` 已停用，线上 `.env` 里的旧行可忽略。
+- 管理员账号初始凭据：`/opt/score-analyzer/data/admin_credentials.txt`（权限 600），登录后请尽快改密码。
+
+**开号 / 改密**（在服务器 `/opt/score-analyzer/` 下）：
+```bash
+./venv/bin/python admin_create_user.py create --phone 13800000000 --nickname 小明 --password Init2026
+./venv/bin/python admin_create_user.py list
+./venv/bin/python admin_create_user.py set-password --phone 13800000000 --password NewPass2026
+```
+
+**云端视觉 API（已配置）**：阿里云百炼专属实例（OpenAI 兼容端点），模型 `qwen3-vl-plus`，密钥在服务器 `.env`。2026-11-26 实测：合成成绩表（三科分数+名次）识别全部准确。换模型/换密钥：改 `.env` 三项后 `sudo systemctl restart score-web`。当时选云端 API 的原因：本机 `qwen2.5-vl-7b` 约 6GB 权重，服务器只有 3.6G 内存，跑不动。
+
+**运维**：
+```bash
+sudo systemctl status score-web
+sudo journalctl -u score-web -f
+sudo systemctl restart score-web
+sudo nginx -t && sudo systemctl reload nginx
+# 重新部署：本地打包后 scp，再 sudo bash deploy/install.sh（幂等，保留 .env）
+```
+
+**部署产物**（`deploy/`）：`install.sh` 安装脚本、`score-web.service` systemd unit、`nginx-score.conf` + `nginx-score-limit.conf` Nginx 配置、`env.example` 环境变量模板、`smoke_online.py` 线上冒烟验收。
+
+**安全说明**：当前是 HTTP 明文（无域名无法上 Let's Encrypt），密码在传输层未加密，仅限家长群小范围使用。若要正式对外开放，建议绑域名 + HTTPS。Nginx 对登录/重置接口做了 30 次/分钟限流。
+
+## 怎么跑（本地开发）
+
+```bash
+# 1. 启动服务（默认只绑 127.0.0.1）
+python app.py
+# 浏览器打开 http://127.0.0.1:8765/
+
+# 2.（可选）给账号造演示数据
+python seed_demo.py --phone 13800000000
+
+# 3.（可选）把加用户体系之前的无主老数据归到自己的账号
+python migrate_legacy.py --phone 13800000000            # 预览
+python migrate_legacy.py --phone 13800000000 --apply    # 执行
+```
+
+## 验收
+
+```bash
+python verify_users.py          # 本地 59 项（临时库 + 真实 HTTP）
+```
+
+覆盖：未登录拦截、注册查重、密码复杂度、登录/token、双账号数据隔离、越权改删、改密码、重置密码（短信验证码）、验证码限频/用途绑定/输错 5 次作废/用完即焚/日限、昵称显示、照片目录按用户分、登出，以及**线上开关**（注册关闭 403、云端 API 未配密钥时明确报错、meta 不泄露密钥）。
+
+线上验收（在服务器执行）：`python3 deploy/smoke_online.py`（26 项，只用测试号、不打印凭据）。逐项复查用 `deploy/服务器内部验收清单.md`。
+
+## 视觉模型（本地开发用）
+
+本机 Ollama 需有 `qwen2.5-vl-7b` 视觉模型。实测走通的 GGUF 本地注册方式（Ollama 0.40）：
+
+```bash
+# 1. 下载两个文件（来源：modelscope.cn/bartowski/Qwen_Qwen2.5-VL-7B-Instruct-GGUF）
+#    Qwen_Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf（主模型，约 4.7GB）
+#    mmproj-Qwen_Qwen2.5-VL-7B-Instruct-f16.gguf（视觉投影，约 1.35GB）
+
+# 2. 写 Modelfile（关键：两条 FROM，第二条挂 mmproj 投影器）
+#    FROM ./Qwen_Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf
+#    FROM ./mmproj-Qwen_Qwen2.5-VL-7B-Instruct-f16.gguf
+#    TEMPLATE """{{- if .System }}<|im_start|>system {{ .System }}<|im_end|>
+#    {{- end }}{{- if .Prompt }}<|im_start|>user {{ if .Images }}{{ .Images }}{{ end }}{{ .Prompt }}<|im_end|>
+#    {{- end }}<|im_start|>assistant {{ .Response }}<|im_end|>"""
+
+# 3. 注册
+#    ollama create qwen2.5-vl-7b -f Modelfile
+
+# 4. 验证（ollama show 应显示 Capabilities: vision）
+#    ollama show qwen2.5-vl-7b
+```
+
+注意：
+- 不要用 `ADAPTER`（Ollama 0.40 已移除 LoRA adapter 支持），用**第二条 `FROM`** 挂 mmproj。
+- `/api/generate` 的 `images` 参数要**纯 base64**，不要带 `data:image/...` 前缀，否则报 400（云端 OpenAI 兼容接口要的是 `data:image/...;base64,` 前缀，代码里已按后端区分）。
+- 首次调用 7B 视觉模型有约 20-30 秒冷启动（加载 6GB 权重），之后会快。
+- 切后端：`SCORE_VISION_BACKEND=ollama`（本地默认）或 `api`（线上，填 `.env` 三项）。
+
+## 已知限制
+
+- 提取准确率取决于照片清晰度，识别结果一律先人工确认再入库。
+- 名次为空时不判「跌出前 N 名」警戒线。
+- 线上视觉 API 已接阿里云百炼 `qwen3-vl-plus`（2026-11-26），识别准确率取决于照片清晰度，识别结果一律先人工确认再入库。
+- 线上已开启自助注册（手机号+短信验证码）；账号也可由管理员用 `admin_create_user.py` 预置。重置密码用短信验证码，不再有全局口令。
+- 当前线上是 HTTP 明文（无域名没上 HTTPS），仅限家长群小范围使用；对外开放前建议绑域名 + HTTPS。
+- 公网访问需在腾讯云安全组放行 TCP 8765。
+- 一个账号 = 一个孩子。将来「一个家长看多个孩子」再升级家庭组，V1 不做。
+手机号：***ADMIN_PHONE_REMOVED***
+密码：***REMOVED***
+
+## 目录
+
+```
+app.py                 FastAPI 服务（认证 + 业务接口，全部按 user_id 鉴权 + /api/meta）
+auth.py                密码哈希/复杂度校验、短信验证码、session token
+db.py                  SQLite 数据层（users/sessions/sms_codes + 业务表全部带 user_id）
+extractor.py           多模态提取（云端 OpenAI 兼容 API / 本机 Ollama 双后端）
+config.py              配置（部署开关、视觉后端、密码与验证码规则、.env 加载）
+admin_create_user.py   管理员命令行开号/列账号/改密（线上关自助注册后用它）
+seed_demo.py           演示数据（可指定 --phone 写到某账号）
+migrate_legacy.py      老数据（user_id=0）认领到某账号
+verify_users.py        本地硬验收 59 项（临时库 + 真实 HTTP）
+requirements.txt       Python 依赖
+static/                前端页面（登录/注册/重置浮层 + Chart.js 曲线 + 部署开关适配）
+deploy/                云端部署产物（install.sh / systemd / nginx / .env 模板 / 线上冒烟）
+```

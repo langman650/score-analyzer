@@ -1,0 +1,19 @@
+[Unit]
+Description=Score Analyzer Web (isolated from reconcile-web)
+After=network.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/score-analyzer
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/opt/score-analyzer/.env
+ExecStart=/opt/score-analyzer/venv/bin/uvicorn app:app --host 127.0.0.1 --port 8766 --proxy-headers
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,993 @@
+"""成绩分析工具服务。默认只绑 127.0.0.1，由 Nginx 反代对外。
+
+接口：
+  元信息：
+    GET  /api/meta             前端据此隐藏注册入口、提示识别能力状态（公开）
+  认证（手机号 = 唯一账号）：
+    POST /api/auth/register      注册（可配置关闭，线上由管理员预置账号）
+    POST /api/auth/login         登录（手机号+密码，日常登录不用验证码）-> token
+    POST /api/auth/send-code     发验证码（purpose=register/reset；注册关闭只禁 register）
+    POST /api/auth/reset         重置密码（手机号+短信验证码+自设新密码，旧密码作废）
+    POST /api/auth/change-passwd 修改密码（已登录，验旧密码）
+    POST /api/auth/nickname      改昵称（仅用于显示，不参与登录与隔离）
+    POST /api/auth/logout        登出（token 作废）
+    GET  /api/auth/me            当前用户信息
+    GET  /api/auth/reset-mode    重置方式（现统一为 code 短信验证码）
+  业务（全部要求登录，按 user_id 隔离）：
+    POST /api/extract/scores     上传成绩表照片 -> 提取(不落库，原图存 uploads/<user_id>/tmp/)
+    POST /api/extract/mistakes   上传试卷照片   -> 提取错题(不落库)
+    POST /api/exams              新建考试 + 写入成绩(用户确认后)
+    GET  /api/exams              考试列表（仅本人的）
+    GET  /api/curve?subject=     某科跨考试曲线数据(双轴 + 红线)
+    POST /api/mistakes/confirm   确认错题入库
+    POST /api/mistakes/update    修改单条错题
+    POST /api/mistakes/delete    删除错题
+    GET  /api/mistakes           错题列表
+    GET  /api/weakpoints         薄弱点统计
+    GET/POST /api/settings       警戒线阈值（按用户隔离）
+"""
+import datetime
+import os
+import re
+import shutil
+import time
+import uuid
+
+import auth
+import db
+import config
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+app = FastAPI(title="成绩分析工具")
+
+db.init_db()
+
+
+def _heal_duplicate_exams() -> None:
+    """启动自愈：合并历史上重复入库留下的同名同日期考试（幂等，无重复时零写入）。
+
+    修复前没有去重，同一场考试会被重复入库成两条记录——「我的考试」并排两张一模
+    一样的卡片、曲线上同一天重复打点。这里在服务启动时顺手修掉，用户打开页面看到
+    的就是一场考试一条。失败不影响服务启动（只打日志）。
+    """
+    try:
+        for g in db.merge_duplicate_exams():
+            print(f"[启动修复] 合并重复考试：用户{g['user_id']}「{g['name']}」"
+                  f"{g['exam_date']} 保留 #{g['kept']}，删除 #{g['removed']}")
+    except Exception as exc:  # noqa: BLE001  自愈失败不能拖垮启动
+        print(f"[启动修复] 合并重复考试失败（不影响服务）：{exc}")
+
+
+_heal_duplicate_exams()
+
+
+# ---------------------------------------------------------------- 鉴权
+
+def require_user(authorization: str | None) -> dict:
+    """从 Authorization: Bearer <token> 识别身份。无效/过期一律 401。"""
+    token = ""
+    if authorization and authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+    user = auth.user_from_token(token)
+    if not user:
+        raise HTTPException(401, "未登录或登录已过期")
+    return {**user, "_token": token}
+
+
+def _bearer(request: Request) -> dict:
+    return require_user(request.headers.get("authorization"))
+
+
+# ---------------------------------------------------------------- 认证接口
+
+def _err(status: int, msg: str):
+    raise HTTPException(status, msg)
+
+
+@app.get("/api/meta")
+def meta():
+    """公开元信息：前端据此决定是否显示注册入口、识别功能是否可用。
+    不返回任何密钥或用户数据。"""
+    vision_ok, vision_msg = config.vision_ready()
+    return {
+        "register_enabled": config.REGISTER_ENABLED,
+        "reset_mode": "code",
+        "reset_hint": None,
+        "vision_backend": config.VISION_BACKEND,
+        "vision_ready": vision_ok,
+        "vision_message": None if vision_ok else vision_msg,
+    }
+
+
+@app.post("/api/auth/send-code")
+def send_code(payload: dict):
+    """发验证码：register（注册）/ reset（重置密码）。
+    注册关闭只禁 register——重置密码必须仍能发码，否则老用户进不来。"""
+    if config.SMS_MODE == "disabled":
+        _err(403, "短信验证码服务已关闭，请联系管理员开通账号")
+    phone = (payload.get("phone") or "").strip()
+    purpose = (payload.get("purpose") or "").strip()
+    if not auth.validate_phone(phone):
+        _err(400, "手机号格式不正确")
+    if purpose not in ("register", "reset"):
+        _err(400, "验证码用途不合法")
+    if purpose == "register" and not config.REGISTER_ENABLED:
+        _err(403, "自助注册已关闭，请联系管理员开通账号")
+    out = auth.send_code(phone, purpose)
+    if not out["ok"]:
+        _err(400, out["error"])
+    return JSONResponse(out)
+
+
+@app.post("/api/auth/register")
+def register(payload: dict):
+    """注册：手机号 + 密码 + 昵称 + 验证码（purpose=register）。
+    先查手机号是否已存在，存在则提示，不创建、不覆盖。
+    线上可关闭自助注册，改由 admin_create_user.py 预置账号。"""
+    if not config.REGISTER_ENABLED:
+        _err(403, "自助注册已关闭，请联系管理员开通账号")
+    phone = (payload.get("phone") or "").strip()
+    password = payload.get("password") or ""
+    nickname = (payload.get("nickname") or "").strip()
+    code = (payload.get("code") or "").strip()
+    if not auth.validate_phone(phone):
+        _err(400, "手机号格式不正确")
+    if db.get_user_by_phone(phone):
+        _err(409, "该手机号已注册，可直接登录或重置密码")
+    if not nickname:
+        _err(400, "昵称不能为空")
+    if len(nickname) > 20:
+        _err(400, "昵称最长 20 个字符")
+    pw_err = auth.validate_password(password)
+    if pw_err:
+        _err(400, pw_err)
+    code_err = auth.verify_code(phone, "register", code)
+    if code_err:
+        _err(400, code_err)
+    uid = db.create_user(phone, auth.hash_password(password), nickname)
+    if uid is None:
+        _err(409, "该手机号已注册，可直接登录或重置密码")
+    token = auth.create_session(uid)
+    return {"ok": True, "token": token,
+            "user": {"id": uid, "phone": phone, "nickname": nickname,
+                     "is_admin": db.is_admin(uid)}}
+
+
+@app.post("/api/auth/login")
+def login(payload: dict):
+    """登录：手机号 + 密码（不用验证码）。连续输错 5 次锁 15 分钟，防爆破。"""
+    phone = (payload.get("phone") or "").strip()
+    password = payload.get("password") or ""
+    left = db.login_locked_seconds(phone)
+    if left > 0:
+        _err(429, f"密码连续输错 {config.LOGIN_MAX_FAILS} 次，已临时锁定，请 {max(1, (left + 59) // 60)} 分钟后再试")
+    user = db.get_user_by_phone(phone)
+    if not user or not auth.check_password(password, user["password_hash"]):
+        failed = db.login_fail(phone)
+        if failed < 0:   # 本次刚好触发锁定
+            _err(429, f"密码连续输错 {config.LOGIN_MAX_FAILS} 次，已锁定 {config.LOGIN_LOCK_MINUTES} 分钟")
+        _err(401, f"手机号或密码错误（还可尝试 {config.LOGIN_MAX_FAILS - failed} 次）")
+    db.login_success(phone)            # 登录成功清零失败计数
+    db.bump_login_count(user["id"])   # 累计登录次数
+    token = auth.create_session(user["id"])
+    return {"ok": True, "token": token,
+            "user": {"id": user["id"], "phone": user["phone"],
+                     "nickname": user["nickname"], "is_admin": db.is_admin(user["id"])}}
+
+
+class ResetReq(BaseModel):
+    """重置密码请求体。
+
+    用 Pydantic 模型而不是裸 dict：字段缺失时由框架返回 422「new_password 字段缺失」，
+    而不是被当成空字符串进入复杂度校验，报「密码至少 8 位」把人往错方向带（F7）。
+    """
+    phone: str
+    new_password: str
+    code: str
+
+
+@app.post("/api/auth/reset")
+def reset_password(req: ResetReq):
+    """重置密码（未登录）：手机号 + 短信验证码 + 自己设的新密码。
+    验证码只用于验证手机号归属，不是新密码；旧密码和全部会话立即失效。
+
+    顺序很关键（F8）：**先验码、再校验密码**。验码成功即标记作废（用完即焚），
+    所以哪怕后面密码不合规，这个码也已经烧掉了——按总集规格，一次尝试就该烧一个码。
+    原实现先校验密码、再验码，密码不合格时码从未被消费，同一个码能反复用。"""
+    if config.SMS_MODE == "disabled":
+        _err(403, "短信验证码服务已关闭，无法重置密码，请联系管理员")
+    phone = (req.phone or "").strip()
+    new_password = req.new_password or ""
+    code = (req.code or "").strip()
+    user = db.get_user_by_phone(phone)
+    if not user:
+        _err(400, "该手机号尚未注册")
+
+    code_err = auth.verify_code(phone, "reset", code)
+    if code_err:
+        _err(400, code_err)
+
+    pw_err = auth.validate_password(new_password)
+    if pw_err:
+        # 码已作废，必须告知——否则用户会拿同一个码再试，然后收到「已过期」感到莫名其妙
+        _err(400, pw_err + "（本次验证码已使用作废，请重新获取验证码）")
+
+    db.update_password(user["id"], auth.hash_password(new_password))
+    db.clear_sessions(user["id"])   # 作废全部会话，旧登录态立即踢出
+    db.login_success(phone)         # 清掉旧的失败计数/锁定
+    return {"ok": True}
+
+
+@app.get("/api/auth/reset-mode")
+def reset_mode():
+    """前端据此决定重置密码表单展示哪种方式。现统一使用短信验证码。"""
+    return {"mode": "code", "hint": None}
+
+
+@app.post("/api/auth/change-passwd")
+def change_password(request: Request, payload: dict):
+    """修改密码（已登录）：旧密码验证通过后设新密码。"""
+    user = _bearer(request)
+    old = payload.get("old_password") or ""
+    new = payload.get("new_password") or ""
+    row = db.get_user(user["id"])
+    if not row or not auth.check_password(old, row["password_hash"]):
+        _err(400, "旧密码不正确")
+    pw_err = auth.validate_password(new)
+    if pw_err:
+        _err(400, pw_err)
+    db.update_password(user["id"], auth.hash_password(new))
+    db.clear_sessions(user["id"], except_token=user["_token"])   # 保留当前会话，踢掉其他设备
+    return {"ok": True}
+
+
+@app.post("/api/auth/nickname")
+def set_nickname(request: Request, payload: dict):
+    """改昵称。昵称只用于显示（曲线标题、错题抬头），不参与登录和隔离逻辑。"""
+    user = _bearer(request)
+    nickname = (payload.get("nickname") or "").strip()
+    if not nickname:
+        _err(400, "昵称不能为空")
+    if len(nickname) > 20:
+        _err(400, "昵称最长 20 个字符")
+    db.update_nickname(user["id"], nickname)
+    return {"ok": True, "nickname": nickname}
+
+
+@app.post("/api/auth/logout")
+def logout(request: Request):
+    user = _bearer(request)
+    auth.destroy_session(user["_token"])
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+def me(request: Request):
+    user = _bearer(request)
+    return {"ok": True, "user": {"id": user["id"], "phone": user["phone"],
+                                 "nickname": user["nickname"],
+                                 "is_admin": user.get("is_admin", False)}}
+
+
+# ---------------------------------------------------------------- 管理员：用户管理
+
+def _require_admin(request: Request) -> dict:
+    """管理员专属接口的鉴权：非管理员 403。"""
+    user = _bearer(request)
+    if not user.get("is_admin"):
+        _err(403, "仅管理员可操作")
+    return user
+
+
+@app.get("/api/admin/users")
+def admin_list_users(request: Request):
+    """管理员查看所有用户：电话/昵称/注册时间/登录次数/是否管理员。"""
+    _require_admin(request)
+    return {"users": db.list_users()}
+
+
+@app.post("/api/admin/create-user")
+def admin_create_user(request: Request, payload: dict):
+    """管理员新建用户：电话 + 昵称 + 初始密码（不走短信，不受自助注册开关影响）。
+    创建后把初始密码告知家长，家长登录后可自行改密码。"""
+    _require_admin(request)
+    phone = (payload.get("phone") or "").strip()
+    nickname = (payload.get("nickname") or "").strip()
+    password = payload.get("password") or ""
+    if not auth.validate_phone(phone):
+        _err(400, "手机号格式不正确（应为 11 位，1 开头）")
+    if db.get_user_by_phone(phone):
+        _err(409, "该手机号已存在")
+    if not nickname or len(nickname) > 20:
+        _err(400, "昵称不能为空且最长 20 个字符")
+    pw_err = auth.validate_password(password)
+    if pw_err:
+        _err(400, pw_err)
+    uid = db.create_user(phone, auth.hash_password(password), nickname)
+    if uid is None:
+        _err(409, "该手机号已存在")
+    return {"ok": True, "user": {"id": uid, "phone": phone, "nickname": nickname}}
+
+
+# ---------------------------------------------------------------- 意见建议收集
+
+@app.post("/api/suggest")
+def suggest(request: Request, payload: dict):
+    """用户意见/建议：追加写入 suggests 文件，作为收集需求的渠道。
+    记录 时间 / 用户手机号 / 昵称 / 内容，一行一条 JSON，方便后面 grep 分析。"""
+    user = _bearer(request)
+    content = (payload.get("content") or "").strip()
+    if not content:
+        _err(400, "意见内容不能为空")
+    if len(content) > 2000:
+        _err(400, "意见内容过长（最多 2000 字）")
+    import datetime
+    import json as _json
+    config.SUGGEST_FILE.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "user_id": user["id"],
+        "phone": user["phone"],
+        "nickname": user["nickname"],
+        "content": content,
+    }
+    with config.SUGGEST_FILE.open("a", encoding="utf-8") as f:
+        f.write(_json.dumps(record, ensure_ascii=False) + "\n")
+    return {"ok": True}
+
+
+@app.get("/api/admin/suggests")
+def admin_list_suggests(request: Request):
+    """管理员查看全部意见建议（倒序，最新在前）。否则意见只是单向留言，没人看得到。"""
+    _require_admin(request)
+    import json as _json
+    items: list[dict] = []
+    try:
+        if config.SUGGEST_FILE.exists():
+            for line in config.SUGGEST_FILE.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    items.append(_json.loads(line))
+                except _json.JSONDecodeError:
+                    continue  # 单条脏数据跳过，不整页失败
+    except OSError:
+        pass  # 文件读不到就当没意见，不报错
+    items.reverse()  # 最新在前
+    return {"suggests": items}
+
+
+# ---------------------------------------------------------------- 提取（不落库，原图按用户隔离）
+
+def _save_upload(user_id: int, file: UploadFile) -> str:
+    """保存上传照片到本机 uploads/<user_id>/tmp/，返回文件路径。
+    照片路径按用户分：别人的确认页里看不到我的原图。"""
+    ext = (file.filename or "img.jpg").rsplit(".", 1)[-1].lower() or "jpg"
+    if ext not in ("jpg", "jpeg", "png", "webp", "bmp"):
+        ext = "jpg"
+    dest_dir = config.UPLOAD_DIR / str(user_id) / "tmp"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    name = f"{uuid.uuid4().hex}.{ext}"
+    dest = dest_dir / name
+    with dest.open("wb") as f:
+        shutil.copyfileobj(file.file, f)
+    return str(dest)
+
+
+# 缩略图压缩参数：长边上限 + JPEG 质量。单张原图 3~4MB，压到长边 1080 后约 150~400KB。
+THUMB_MAX_SIDE = 1080
+THUMB_QUALITY = 82
+
+
+def _make_thumbnail(user_id: int, src_path: str) -> str:
+    """把原图压缩成缩略图存到 uploads/<uid>/thumb/，返回相对路径（相对 UPLOAD_DIR）。
+    用 Pillow：长边缩到 THUMB_MAX_SIDE 以内、统一转 JPEG、质量 82。
+    返回 '' 表示压缩失败（Pillow 缺失/图损坏），调用方自行决定是否保留原图兜底。"""
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        return ""  # 没装 Pillow 就降级：不生成缩略图，原图按原逻辑处理
+    try:
+        with Image.open(src_path) as im:
+            im = ImageOps.exif_transpose(im)  # 手机拍照的 EXIF 旋转纠正
+            im = im.convert("RGB")            # 统一转 RGB，JPEG 才能存
+            w, h = im.size
+            scale = THUMB_MAX_SIDE / max(w, h)
+            if scale < 1:
+                im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
+            dest_dir = config.UPLOAD_DIR / str(user_id) / "thumb"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            name = f"{uuid.uuid4().hex}.jpg"
+            dest = dest_dir / name
+            im.save(dest, "JPEG", quality=THUMB_QUALITY, optimize=True)
+        return f"thumb/{name}"
+    except Exception as exc:  # 图损坏等，降级不抛
+        print(f"[缩略图] 生成失败 {src_path}: {exc}", flush=True)
+        return ""
+
+
+def _cleanup_tmp(max_age_seconds: int = 86400) -> int:
+    """清理 uploads/*/tmp/ 里超过 max_age_seconds 的孤儿临时图（识别后忘了删的）。
+    返回删除的文件数。识别成功路径会即时删原图，这里是兜底：识别中途崩溃/用户传了
+    没识别就离开留下的垃圾。"""
+    removed = 0
+    now = time.time()
+    uploads = config.UPLOAD_DIR
+    if not uploads.exists():
+        return 0
+    for uid_dir in uploads.iterdir():
+        if not uid_dir.is_dir():
+            continue
+        tmp_dir = uid_dir / "tmp"
+        if not tmp_dir.exists():
+            continue
+        for f in tmp_dir.iterdir():
+            try:
+                if f.is_file() and now - f.stat().st_mtime > max_age_seconds:
+                    f.unlink()
+                    removed += 1
+            except OSError:
+                continue
+    return removed
+
+
+def _vision_gate() -> None:
+    """识别前预检：云端 API 未配密钥时直接给出明确提示，不静默失败、不白传照片。"""
+    ok, msg = config.vision_ready()
+    if not ok:
+        _err(503, msg)
+
+
+@app.post("/api/extract/scores")
+async def extract_scores(request: Request, files: list[UploadFile] = File(...)):
+    user = _bearer(request)
+    _vision_gate()
+    if len(files) > 5:
+        _err(400, "一次最多上传 5 张图片")
+    return JSONResponse(_extract_multi(user["id"], files, "scores"))
+
+
+@app.post("/api/extract/mistakes")
+async def extract_mistakes(request: Request, files: list[UploadFile] = File(...)):
+    user = _bearer(request)
+    _vision_gate()
+    if len(files) > 5:
+        _err(400, "一次最多上传 5 张图片")
+    return JSONResponse(_extract_multi(user["id"], files, "mistakes"))
+
+
+def _extract_multi(user_id: int, files: list[UploadFile], kind: str) -> dict:
+    """多张照片分别识别后合并。任一图识别失败不影响其他图；全失败返回错误。
+
+    图片存储（方案 2：压缩 + 缩略图留存）：
+      - 识别成功后，把原图压成缩略图存 thumb/（长边 1080、质量 82），删掉 tmp 原图；
+      - 只对「成绩单」保留缩略图（错题图不保留，只留文字结果），缩略图路径随结果返回，
+        入库时由前端带上写进 exams.image。
+      - Pillow 缺失时降级：保留原图不删（宁可占点空间也不丢图）。"""
+    merged = None
+    errors = []
+    ok_count = 0
+    thumbnail = ""  # 只对成绩单保留一张缩略图（多张取第一张识别成功的）
+    for f in files:
+        path = _save_upload(user_id, f)
+        r = _extract_with(path, kind)
+        if r.get("ok"):
+            ok_count += 1
+            if kind == "scores" and not thumbnail:
+                thumbnail = _make_thumbnail(user_id, path)
+                # 生成缩略图成功后删原图；失败则保留原图兜底
+                if thumbnail:
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+                else:
+                    # 没缩略图就别删原图（Pillow 缺失时原图是唯一可看的版本）
+                    pass
+            else:
+                # 错题图 / 非首张成绩图：不保留，直接删原图
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+            if merged is None:
+                merged = r
+            else:
+                # 合并成绩行 / 错题列表（去重靠用户确认页核对，不做自动去重）
+                key = "scores" if kind == "scores" else "mistakes"
+                if key in r:
+                    merged.setdefault(key, []).extend(r.get(key, []))
+        else:
+            # 识别失败：原图也别留，删掉（失败原因已写进日志 journal）
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            errors.append(r.get("error", "未知错误"))
+    if merged is None:
+        # 全失败：返回第一个错误（前端据此提示），附错误数量
+        return {"ok": False, "error": errors[0] if errors else "识别失败：未返回结果",
+                "detail": f"{len(errors)} 张图片全部识别失败"}
+    # 部分成功：带上成功的合并结果，同时附上失败张数提示
+    merged["_partial_errors"] = errors
+    if thumbnail:
+        merged["thumbnail"] = thumbnail
+    return merged
+
+
+def _extract_with(path: str, kind: str) -> dict:
+    import extractor
+    try:
+        if kind == "scores":
+            r = extractor.extract_scores(path)
+        else:
+            r = extractor.extract_mistakes(path)
+    except Exception as e:  # Ollama 挂了/超时等，返回统一错误结构
+        return {"ok": False, "error": _friendly_vision_error(e)}
+    if not r.get("ok"):
+        # 识别失败时把原因和模型原始输出写进 journal，事后不用去翻 tmp 图片
+        print(f"[提取失败] {kind} 图片={path.rsplit('/', 1)[-1]} "
+              f"原因={r.get('error')} 原始输出={(r.get('raw') or '')[:300]!r}",
+              flush=True)
+    return r
+
+
+def _friendly_vision_error(e: Exception) -> str:
+    """把底层异常翻译成家长看得懂的中文，而不是甩一堆英文堆栈/HTTP 码。"""
+    msg = str(e)
+    low = msg.lower()
+    if "timed out" in low or "timeout" in low or "超时" in msg:
+        return "识别超时：视觉服务响应太慢（可能网络不稳或服务繁忙），请稍后重试"
+    if "connection" in low or "refused" in low or "name or service" in low or "resolve" in low:
+        return "识别失败：无法连接视觉服务，请检查服务器网络后重试"
+    if "401" in msg or "unauthorized" in low:
+        return "识别失败：视觉服务密钥无效或已过期，请联系管理员"
+    if "http" in low and ("403" in msg or "404" in msg or "429" in msg or "500" in msg or "502" in msg or "503" in msg):
+        return f"识别失败：视觉服务异常（{msg[:120]}）"
+    if msg and msg.strip():
+        return f"识别失败：{msg}"
+    return "识别失败：未知错误"
+
+
+# ---------------------------------------------------------------- 考试 + 成绩
+
+def _validate_scores(rows) -> list[str]:
+    """成绩入库前逐条校验（F5）。返回错误说明列表，空列表表示全部通过。
+
+    规则：科目名非空；分数/满分是数字；满分 > 0；0 ≤ 分数 ≤ 满分；
+    名次与排名人数要填就一起填，都填时 1 ≤ 名次 ≤ 排名人数。
+    校验不过整单拒绝——半截入库比不入库更糟：曲线会带着脏点，家长还看不出来。
+    """
+    if not isinstance(rows, list):
+        return ["scores 必须是数组"]
+    errs: list[str] = []
+    for i, r in enumerate(rows, 1):
+        if not isinstance(r, dict):
+            errs.append(f"第{i}条：格式不正确（应为对象）")
+            continue
+        subj = str(r.get("subject") or "").strip()
+        who = f"第{i}条（{subj}）" if subj else f"第{i}条"
+        if not subj:
+            errs.append(f"第{i}条：科目名不能为空")
+        try:
+            score = float(r.get("score"))
+        except (TypeError, ValueError):
+            errs.append(f"{who}：分数必须是数字")
+            score = None
+        try:
+            full = float(r.get("full_score"))
+        except (TypeError, ValueError):
+            errs.append(f"{who}：满分必须是数字")
+            full = None
+        if full is not None and full <= 0:
+            errs.append(f"{who}：满分必须大于 0")
+        if score is not None and score < 0:
+            errs.append(f"{who}：分数不能为负（当前 {score:g}）")
+        if score is not None and full is not None and full > 0 and score > full:
+            errs.append(f"{who}：分数 {score:g} 超过满分 {full:g}")
+
+        rank, rank_total = r.get("rank"), r.get("rank_total")
+        has_rank = rank not in (None, "")
+        has_total = rank_total not in (None, "")
+        if has_rank != has_total:
+            errs.append(f"{who}：名次与排名人数需同时填写")
+        if has_rank and has_total:
+            try:
+                rk, rt = int(rank), int(rank_total)
+            except (TypeError, ValueError):
+                errs.append(f"{who}：名次与排名人数必须是整数")
+            else:
+                if rt <= 0:
+                    errs.append(f"{who}：排名人数必须大于 0")
+                elif rk < 1:
+                    errs.append(f"{who}：名次必须 ≥ 1（当前 {rk}）")
+                elif rk > rt:
+                    errs.append(f"{who}：名次 {rk} 超过排名人数 {rt}")
+    return errs
+
+
+def _score_err_text(errs: list[str]) -> str:
+    """把校验错误拼成一条人话，最多列 6 处，避免刷屏。"""
+    head = "；".join(errs[:6])
+    return head + (f"（共 {len(errs)} 处问题）" if len(errs) > 6 else "")
+
+
+_DATE_RE = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})$")
+
+
+def _parse_exam_date(raw: str) -> str | None:
+    """校验考试日期（F11）。只认 YYYY-MM-DD，且必须是真实存在的日期。
+
+    返回规整后的 YYYY-MM-DD；非法返回 None。双重校验：
+      1. 正则先卡形态（拒绝 "2026/11/27"、"2026年11月27日"、"abc" 等）；
+      2. datetime 再卡真实性（拒绝 2026-13-45、2026-02-30、平年 2-29 等）。
+    """
+    s = (raw or "").strip()
+    m = _DATE_RE.match(s)
+    if not m:
+        return None
+    y, mo, d = (int(x) for x in m.groups())
+    try:
+        datetime.date(y, mo, d)
+    except ValueError:
+        return None
+    return f"{y:04d}-{mo:02d}-{d:02d}"
+
+
+@app.post("/api/exams")
+def create_exam(payload: dict, request: Request):
+    """用户确认提取结果后调用：建考试 + 写成绩。payload 含 name/exam_date/scores[]。
+
+    同名同日期已存在时返回 409 并带 duplicate/exam_id，前端据此问「覆盖还是新建」；
+    用户选覆盖则带 overwrite=true 重发，复用原 exam_id 覆盖成绩（F6）。"""
+    user = _bearer(request)
+    name = (payload.get("name") or "").strip()
+    raw_date = (payload.get("exam_date") or "").strip()
+    scores = payload.get("scores") or []
+    if not name:
+        _err(400, "考试名不能为空")
+    if len(name) > 40:
+        _err(400, "考试名最长 40 个字符")
+    if not scores:
+        _err(400, "成绩不能为空")
+
+    # 考试日期（F11）：留空/不传默认当天；传了值但非法（格式错或日期不存在）直接 400 拒绝。
+    if not raw_date:
+        exam_date = datetime.date.today().strftime("%Y-%m-%d")
+    else:
+        parsed_date = _parse_exam_date(raw_date)
+        if parsed_date is None:
+            _err(400, f"考试日期「{raw_date}」格式不正确，应为 YYYY-MM-DD 且是真实存在的日期")
+        exam_date = parsed_date
+
+    errs = _validate_scores(scores)
+    if errs:
+        _err(400, "成绩校验未通过，本次未入库：" + _score_err_text(errs))
+
+    dup = db.find_exam(user["id"], name, exam_date)
+    overwrite = bool(payload.get("overwrite"))
+    if dup and not overwrite:
+        return JSONResponse(status_code=409, content={
+            "detail": (f"已存在同名同日期的考试「{name}」（{exam_date}），"
+                       f"已有科目：{'、'.join(dup['subjects']) or '无'}"),
+            "duplicate": True,
+            "exam_id": dup["id"],
+            "subjects": dup["subjects"],
+        })
+
+    exam_id = dup["id"] if dup else db.add_exam(
+        user["id"], name, exam_date, payload.get("note", ""), payload.get("image", ""))
+    if payload.get("image"):
+        # 覆盖/新建时把缩略图路径挂到考试（新建时 add_exam 已带，这里兜底覆盖场景）
+        db.set_exam_image(user["id"], exam_id, payload["image"])
+    n = db.upsert_scores(user["id"], exam_id, scores)
+    return {"ok": True, "exam_id": exam_id, "saved": n, "overwritten": bool(dup)}
+
+
+@app.get("/api/exams")
+def list_exams(request: Request):
+    """考试列表（仅本人的），每条附带该考试已录的成绩，供「我的考试」管理和改分。"""
+    user = _bearer(request)
+    exams = db.list_exams(user["id"])
+    by_exam: dict[int, list[dict]] = {}
+    for r in db.list_scores(user["id"]):
+        by_exam.setdefault(r["exam_id"], []).append({
+            "subject": r["subject"], "score": r["score"], "full_score": r["full_score"],
+            "rank": r["rank"], "rank_total": r["rank_total"], "score_rate": r["score_rate"],
+        })
+    for e in exams:
+        e["scores"] = sorted(by_exam.get(e["id"], []), key=lambda x: x["subject"])
+    return {"exams": exams}
+
+
+@app.delete("/api/exams/{exam_id}")
+def delete_exam(exam_id: int, request: Request):
+    """删除考试及其全部成绩、错题（外键级联）。录错的考试终于能删掉了（F6）。"""
+    user = _bearer(request)
+    exam = db.get_exam(user["id"], exam_id)
+    if not exam:
+        _err(403, "该考试不存在或不是你的数据")
+    db.delete_exam(user["id"], exam_id)
+    _delete_exam_image(user["id"], exam.get("image") or "")
+    return {"ok": True, "deleted": exam_id}
+
+
+def _delete_exam_image(user_id: int, image: str) -> None:
+    """删除考试关联的缩略图文件（考试删除时同步清掉，避免孤儿图堆积）。"""
+    if not image:
+        return
+    # image 是相对路径（thumb/xxx.jpg），只允许删 thumb/ 下的文件，防路径穿越
+    if not image.startswith("thumb/"):
+        return
+    p = (config.UPLOAD_DIR / str(user_id) / image).resolve()
+    base = (config.UPLOAD_DIR / str(user_id)).resolve()
+    try:
+        if str(p).startswith(str(base)) and p.is_file():
+            p.unlink()
+    except OSError:
+        pass
+
+
+@app.post("/api/exams/{exam_id}/scores")
+def update_exam_score(exam_id: int, payload: dict, request: Request):
+    """改单科成绩（F6）：payload 带 subject + 要改的字段，未传的字段沿用原值。
+    score_rate 由后端重算，不接受前端传入。"""
+    user = _bearer(request)
+    if not db.get_exam(user["id"], exam_id):
+        _err(403, "该考试不存在或不是你的数据")
+    subject = (payload.get("subject") or "").strip()
+    if not subject:
+        _err(400, "缺 subject 参数")
+    cur = next((r for r in db.list_scores(user["id"], exam_id)
+                if r["subject"] == subject), None)
+    if cur is None:
+        _err(404, f"该考试下没有「{subject}」这一科")
+    merged = {k: cur[k] for k in ("score", "full_score", "rank", "rank_total")}
+    merged.update({k: v for k, v in payload.items()
+                   if k in ("score", "full_score", "rank", "rank_total")})
+    merged["subject"] = subject
+    errs = _validate_scores([merged])
+    if errs:
+        _err(400, "改分校验未通过：" + _score_err_text(errs))
+    db.update_score(user["id"], exam_id, subject, merged)
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- 曲线
+
+@app.get("/api/curve")
+def curve(request: Request, subject: str | None = None):
+    """某科跨考试曲线：绝对分 + 得分率双轴，附两条红线阈值。按考试日期升序。
+    标题用昵称显示（昵称不参与登录和隔离逻辑，身份永远是 user_id）。
+    注意：subject 设为可选，先鉴权再校验参数——未登录时不能因缺参先返回 422 暴露接口签名。
+
+    subject 为空（前端首次加载用它拉科目列表）时**不报错**，返回空 points + 全部科目：
+    约定是「无科目 → 空列表」，不是「无参数 → 400」。原实现返回 400，前端 catch 静默吞掉，
+    导致科目下拉永远为空、初始曲线不渲染（F10）。"""
+    user = _bearer(request)
+    exams = db.list_exams(user["id"])
+    rows = db.list_scores(user["id"])
+    settings = db.get_settings(user["id"])
+
+    subject = (subject or "").strip()
+    subjects = sorted({r["subject"] for r in rows})
+    if not subject:
+        # 只要科目清单，不画点：subjects 供下拉填充，points 为空由前端画空态
+        return {
+            "subject": "",
+            "nickname": user["nickname"],
+            "points": [],
+            "red_line_score_rate": settings["red_line_score_rate"],
+            "red_line_rank": settings["red_line_rank"],
+            "subjects": subjects,
+        }
+
+    by_exam = {e["id"]: e for e in exams}
+    points = []
+    for r in rows:
+        if r["subject"] != subject:
+            continue
+        e = by_exam.get(r["exam_id"])
+        points.append({
+            "exam_id": r["exam_id"],
+            "exam_name": e["name"] if e else f"考试{r['exam_id']}",
+            "exam_date": e["exam_date"] if e else "",
+            "score": r["score"],
+            "full_score": r["full_score"],
+            "score_rate": r["score_rate"],
+            "rank": r["rank"],
+            "rank_total": r["rank_total"],
+        })
+    points.sort(key=lambda p: p["exam_date"])
+
+    # 红线命中标记：得分率 < 阈值，或名次跌出前 N 名（rank 为空则不判名次线）
+    for p in points:
+        flags = []
+        if p["score_rate"] < settings["red_line_score_rate"]:
+            flags.append("得分率过低")
+        if p["rank"] is not None and p["rank"] > settings["red_line_rank"]:
+            flags.append(f"名次跌出前{settings['red_line_rank']}")
+        p["alert"] = flags
+
+    return {
+        "subject": subject,
+        "nickname": user["nickname"],
+        "points": points,
+        "red_line_score_rate": settings["red_line_score_rate"],
+        "red_line_rank": settings["red_line_rank"],
+        "subjects": subjects,
+    }
+
+
+# ---------------------------------------------------------------- 错题
+
+@app.post("/api/mistakes/confirm")
+def confirm_mistakes(payload: dict, request: Request):
+    """确认错题入库：exam_id + subject + items[]（用户已在确认页核对/修改过）。"""
+    user = _bearer(request)
+    exam_id = payload.get("exam_id")
+    subject = (payload.get("subject") or "").strip()
+    items = payload.get("items") or []
+    if not exam_id or not subject or not items:
+        _err(400, "缺 exam_id / subject / items")
+    if not db.get_exam(user["id"], int(exam_id)):
+        _err(403, "该考试不存在或不是你的数据")
+    n = db.add_mistakes(user["id"], int(exam_id), subject, items, status="confirmed")
+    return {"ok": True, "saved": n}
+
+
+@app.post("/api/mistakes/update")
+def update_mistake(payload: dict, request: Request):
+    user = _bearer(request)
+    mid = payload.get("id")
+    if not mid:
+        _err(400, "缺 id")
+    ok = db.update_mistake(user["id"], int(mid), payload.get("fields") or {})
+    if not ok:
+        _err(403, "该错题不存在或不是你的数据")
+    return {"ok": True}
+
+
+@app.post("/api/mistakes/delete")
+def delete_mistakes(payload: dict, request: Request):
+    user = _bearer(request)
+    ids = payload.get("ids") or []
+    if not ids:
+        _err(400, "缺 ids")
+    return {"ok": True, "deleted": db.delete_mistakes(user["id"], [int(i) for i in ids])}
+
+
+@app.get("/api/upload-thumb")
+def upload_thumb(request: Request, path: str):
+    """按当前登录用户返回一张缩略图（确认页阶段图片还没挂到考试上，靠相对路径取）。
+    只允许 thumb/ 前缀，防路径穿越；图片不存在返回 404。"""
+    user = _bearer(request)
+    if not path or not path.startswith("thumb/"):
+        _err(404, "图片路径非法")
+    p = (config.UPLOAD_DIR / str(user["id"]) / path).resolve()
+    base = (config.UPLOAD_DIR / str(user["id"])).resolve()
+    if not str(p).startswith(str(base)) or not p.is_file():
+        _err(404, "图片不存在")
+    return FileResponse(p, media_type="image/jpeg")
+
+
+@app.get("/api/exams/{exam_id}/image")
+def exam_image(exam_id: int, request: Request):
+    """返回考试关联的缩略图（仅本人）。图片走鉴权接口而非静态目录，防止越权看图。"""
+    user = _bearer(request)
+    exam = db.get_exam(user["id"], exam_id)
+    if not exam:
+        _err(403, "该考试不存在或不是你的数据")
+    image = exam.get("image") or ""
+    if not image:
+        _err(404, "该考试没有图片")
+    # 只允许访问 thumb/ 下的相对路径，防路径穿越
+    if not image.startswith("thumb/"):
+        _err(404, "图片路径非法")
+    p = (config.UPLOAD_DIR / str(user["id"]) / image).resolve()
+    base = (config.UPLOAD_DIR / str(user["id"])).resolve()
+    if not str(p).startswith(str(base)) or not p.is_file():
+        _err(404, "图片不存在")
+    return FileResponse(p, media_type="image/jpeg")
+
+
+@app.get("/api/mistakes")
+def list_mistakes(request: Request, exam_id: int | None = None,
+                  subject: str | None = None, status: str | None = None):
+    user = _bearer(request)
+    return {"mistakes": db.list_mistakes(user["id"], exam_id, status, subject)}
+
+
+@app.post("/api/mistakes/solve")
+def solve_mistake(payload: dict, request: Request):
+    """V2：给一道错题补写「正确答案 + 解题过程」，单独存到 ai_solution 字段。
+
+    用题目原文（无需图片）调文本模型；结果与人工确认过的 solution 分开存、不覆盖，
+    并显著标注「AI 生成，请核对」。返回原文供前端展示，落库 status=generated。
+    """
+    user = _bearer(request)
+    mid = payload.get("id")
+    if not mid:
+        _err(400, "缺 id")
+    m = db.get_mistake(user["id"], int(mid))
+    if not m:
+        _err(403, "该错题不存在或不是你的数据")
+    if not (m.get("question_text") or "").strip():
+        _err(400, "这道题没有题目原文，无法生成解题过程")
+
+    import extractor
+    try:
+        text = extractor.solve_mistake(
+            m.get("question_text") or "",
+            m.get("student_answer") or "",
+            m.get("knowledge_point") or "",
+        )
+    except Exception as e:
+        _err(502, f"AI 解题失败：{e}")
+    if not (text or "").strip():
+        _err(502, "AI 未返回内容，请稍后重试")
+    # 轻量规整：部分模型会漏掉「正确答案：」标签（直接给答案值），这里兜底补上，
+    # 保证前端展示时「正确答案 / 解题过程」两块结构清晰可读。
+    text = text.strip()
+    if not text.startswith("正确答案"):
+        text = "正确答案：\n" + text
+
+    db.set_mistake_ai_solution(user["id"], int(mid), text, "generated")
+    return {"ok": True, "ai_solution": text}
+
+
+@app.get("/api/weakpoints")
+def weakpoints(request: Request, subject: str | None = None):
+    user = _bearer(request)
+    return {"nickname": user["nickname"], "weakpoints": db.weak_points(user["id"], None, subject)}
+
+
+# ---------------------------------------------------------------- 设置
+
+@app.get("/api/settings")
+def get_settings(request: Request):
+    user = _bearer(request)
+    return db.get_settings(user["id"])
+
+
+@app.post("/api/settings")
+def set_settings(payload: dict, request: Request):
+    user = _bearer(request)
+    if "red_line_score_rate" in payload:
+        db.set_setting(user["id"], "red_line_score_rate", float(payload["red_line_score_rate"]))
+    if "red_line_rank" in payload:
+        db.set_setting(user["id"], "red_line_rank", int(payload["red_line_rank"]))
+    return db.get_settings(user["id"])
+
+
+# ---------------------------------------------------------------- 静态页面
+
+app.mount("/static", StaticFiles(directory=config.BASE / "static"), name="static")
+
+
+@app.get("/")
+def index():
+    return FileResponse(config.BASE / "static" / "index.html")
+
+
+def _heal_stale_tmp() -> None:
+    """启动兜底：清掉超过 24 小时的 tmp 孤儿临时图（识别后忘了删的）。
+    失败不影响启动。放文件末尾、所有函数定义之后调用，确保 _cleanup_tmp 已就绪。"""
+    try:
+        n = _cleanup_tmp(max_age_seconds=86400)
+        if n:
+            print(f"[启动清理] 已删除 {n} 张过期临时图")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[启动清理] 清理临时图失败（不影响服务）：{exc}")
+
+
+_heal_stale_tmp()
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host=config.HOST, port=config.PORT)
