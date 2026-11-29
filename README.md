@@ -94,7 +94,9 @@ sudo nginx -t && sudo systemctl reload nginx
 
 **部署产物**（`deploy/`）：`install.sh` 安装脚本、`score-web.service` systemd unit、`nginx-score.conf` + `nginx-score-limit.conf` Nginx 配置、`env.example` 环境变量模板、`smoke_online.py` 线上冒烟验收。
 
-**安全说明**：当前是 HTTP 明文（无域名无法上 Let's Encrypt），密码在传输层未加密，仅限家长群小范围使用。若要正式对外开放，建议绑域名 + HTTPS。Nginx 对登录/重置接口做了 30 次/分钟限流。
+**安全说明**：当前是 HTTP 明文（无域名无法上 Let's Encrypt），密码在传输层未加密，仅限家长群小范围使用。若要正式对外开放，建议绑域名 + HTTPS。Nginx 限流：登录/重置接口 30 次/分钟（按 IP），**短信验证码接口 10 次/分钟（按 IP）**——发码按条计费，应用层只按「手机号」限频，必须靠 IP 兜底防止换号刷爆短信。
+
+**凭据管理**：管理员初始密码不写进本仓库，也不留在服务器明文文件里。`data/admin_credentials.txt` 只记录账号信息，重置密码用 `admin_create_user.py set-password`（服务端执行，见该文件内的注释）。`.env` 里的密钥（短信、视觉 API）同样只存在于服务器，权限 600。
 
 ## 怎么跑（本地开发）
 
