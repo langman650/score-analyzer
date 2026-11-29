@@ -11,6 +11,11 @@
 data/
 uploads/
 
+# ---- 管理员初始凭据（绝不入库）----
+admin_credentials.txt
+*credentials*.txt
+*.env.bak-*
+
 # ---- 测试 / 临时文件（截图、样例图片）----
 *.png
 *.jpg
