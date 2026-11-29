@@ -206,12 +206,21 @@ python verify_users.py          # 本地 59 项（临时库 + 真实 HTTP）
 ## 已知限制
 
 - 提取准确率取决于照片清晰度，识别结果一律先人工确认再入库。
-- 名次为空时不判「跌出前 N 名」警戒线。
+- 名次为空时不判「跌出前 N 名」警戒线 —— 见 [Issue #2](https://github.com/langman650/score-analyzer/issues/2)。
 - 线上视觉 API 已接阿里云百炼 `qwen3-vl-plus`（2026-11-26），识别准确率取决于照片清晰度，识别结果一律先人工确认再入库。
 - 线上已开启自助注册（手机号+短信验证码）；账号也可由管理员用 `admin_create_user.py` 预置。重置密码用短信验证码，不再有全局口令。
-- 当前线上是 HTTP 明文（无域名没上 HTTPS），仅限家长群小范围使用；对外开放前建议绑域名 + HTTPS。
+- 当前线上是 HTTP 明文（无域名没上 HTTPS），仅限家长群小范围使用；对外开放前建议绑域名 + HTTPS —— 见 [Issue #3](https://github.com/langman650/score-analyzer/issues/3)。
 - 公网访问需在腾讯云安全组放行 TCP 8765。
-- 一个账号 = 一个孩子。将来「一个家长看多个孩子」再升级家庭组，V1 不做。
+- 一个账号 = 一个孩子。将来「一个家长看多个孩子」再升级家庭组，V1 不做 —— 见 [Issue #5](https://github.com/langman650/score-analyzer/issues/5)。
+
+## Roadmap / Issues
+
+后续规划与待办都在 [GitHub Issues](https://github.com/langman650/score-analyzer/issues)，按优先级：
+
+- **安全加固**：[#3 绑域名上 HTTPS](https://github.com/langman650/score-analyzer/issues/3)（当前 HTTP 明文，密码/验证码未加密传输）
+- **产品功能（P1）**：[#5 多孩管理](https://github.com/langman650/score-analyzer/issues/5) · [#6 班级均分对比线](https://github.com/langman650/score-analyzer/issues/6) · [#8 错题知识点打标](https://github.com/langman650/score-analyzer/issues/8) · [#7 错题重练](https://github.com/langman650/score-analyzer/issues/7)
+- **信任兑现**：[#4 数据导出备份](https://github.com/langman650/score-analyzer/issues/4)（「数据永远在家长手里」要靠可导出兑现）
+- **已知缺陷**：[#1 reset 字段名误导（F7）](https://github.com/langman650/score-analyzer/issues/1) · [#2 名次为空不判警戒线](https://github.com/langman650/score-analyzer/issues/2)
 
 ## 目录
 
