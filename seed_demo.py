@@ -1,7 +1,7 @@
 """造演示数据：不用拍照就能先看曲线/薄弱点效果。
 
 用法：
-  python seed_demo.py --phone 13800000000    # 数据写到指定账号（推荐，须已注册）
+  python seed_demo.py --phone 138XXXXXXXX    # 数据写到指定账号（推荐，须已注册）
   python seed_demo.py                        # 不指定账号 -> 写成无主数据(user_id=0)，
                                              # 谁都看不到，需要 migrate_legacy.py 认领
 """

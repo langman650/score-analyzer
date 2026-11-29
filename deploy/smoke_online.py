@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 
 BASE = "http://127.0.0.1:8765"
-APP = "/opt/score-analyzer"
+APP = os.environ.get("SCORE_APP_DIR", "")  # 服务器部署目录，执行前 export SCORE_APP_DIR=<部署目录>
 PASS, FAIL = 0, 0
 
 
@@ -76,7 +76,7 @@ def main():
     pwd_b = "Test" + secrets.token_hex(4) + "9"
     phone_a, phone_b = "13900009001", "13900009002"
     # 清掉可能存在的历史同名账号，保证脚本可重复跑
-    with sqlite3.connect(os.path.join(APP, "data", "scores.db")) as c:
+    with sqlite3.connect(os.path.join(APP, "data", os.environ.get("SCORE_DB_NAME", "scores.db"))) as c:
         c.execute("PRAGMA foreign_keys=ON")
         c.execute("DELETE FROM users WHERE phone IN (?,?)", (phone_a, phone_b))
         c.commit()
@@ -140,7 +140,7 @@ def main():
     check("识别接口返回 503 而不是静默失败", out == "503", f"实际 {out}")
 
     print("\n[7] 清理测试账号 A / B（级联删除其考试与错题）")
-    with sqlite3.connect(os.path.join(APP, "data", "scores.db")) as c:
+    with sqlite3.connect(os.path.join(APP, "data", os.environ.get("SCORE_DB_NAME", "scores.db"))) as c:
         c.execute("PRAGMA foreign_keys=ON")
         c.execute("DELETE FROM users WHERE phone IN (?,?)", (phone_a, phone_b))
         c.commit()

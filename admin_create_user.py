@@ -1,11 +1,11 @@
 """管理员命令行：预置 / 管理家长账号（线上关闭自助注册后用它开号）。
 
 用法：
-  python admin_create_user.py create --phone 13800000000 --nickname 小明 --password "$P"
+  python admin_create_user.py create --phone 138XXXXXXXX --nickname 小明 --password "$P"
   python admin_create_user.py list
-  python admin_create_user.py set-password --phone 13800000000 --password "$P"
+  python admin_create_user.py set-password --phone 138XXXXXXXX --password "$P"
 
-注意：示例中的 13800000000 为占位测试号，$P 为交互输入的密码（勿写进命令行历史）。
+注意：示例中的 138XXXXXXXX 为占位测试号，$P 为交互输入的密码（勿写进命令行历史）。
 
 说明：
 - 直接写库，不走 /api/auth/register，因此不受「关闭自助注册」开关影响。

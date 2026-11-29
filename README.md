@@ -2,7 +2,7 @@
 
 给儿子用 + 家长群小范围分享。**一个账号 = 一个孩子**：每个用户只能看到自己的成绩、错题、照片，看不到别人的。
 
-本地开发版跑 `127.0.0.1:8765`（默认本机 Ollama 视觉模型）；云端版独立部署在 `/opt/score-analyzer/`，走云端视觉 API，详见文末「云端部署」。
+本地开发版跑 `127.0.0.1:8765`（默认本机 Ollama 视觉模型）；云端版独立部署在服务器 `<部署目录>/`，走云端视觉 API，详见文末「云端部署」。
 
 ## 为什么这么做（设计取舍 + 踩坑）
 
@@ -65,55 +65,55 @@
 
 **登录防爆破**：同手机号连续输错密码 5 次锁定 15 分钟（按手机号计数，不存在的号也算），返回 429；锁定期内即使密码正确也拒绝；成功登录或密码重置后清零。计数存 `login_attempts` 表，重启服务不丢。
 
-## 云端部署（与 reconcile-agent 完全隔离）
+## 云端部署（与老项目完全隔离）
 
-**部署位置**：腾讯云广州（服务器公网 IP 与 SSH 登录方式见内部运维记录，不写进仓库），独立目录 `/opt/score-analyzer/`，独立 venv、独立 SQLite 库、独立 systemd 服务、独立端口。不碰 `/opt/reconcile-agent`、`reconcile-web.service` 和 80 端口的 Nginx 配置。
+**部署位置**：腾讯云广州（服务器公网 IP 与 SSH 登录方式见内部运维记录，不写进仓库），独立目录 `<部署目录>/`，独立 venv、独立 SQLite 库、独立 systemd 服务、独立端口。不碰老项目目录、老项目的 systemd 服务和 80 端口的 Nginx 配置。
 
-| 项 | 新项目（score-analyzer） | 老项目（reconcile-agent） |
+| 项 | 新项目（本项目） | 老项目 |
 |---|---|---|
-| 代码目录 | `/opt/score-analyzer/` | `/opt/reconcile-agent/` |
-| systemd 服务 | `score-web` | `reconcile-web` |
+| 代码目录 | `<部署目录>/` | `<老项目部署目录>/` |
+| systemd 服务 | `<新项目服务名>` | `<旧项目服务名>` |
 | 后端端口 | `127.0.0.1:8766` | `127.0.0.1:8000` |
 | 对外端口 | `8765`（Nginx 独立 server） | `80`（default_server） |
-| 数据库 | `/opt/score-analyzer/data/scores.db` | 老项目自己的库 |
-| 上传目录 | `/opt/score-analyzer/data/uploads/` | — |
+| 数据库 | `<部署目录>/data/<数据文件名>` | 老项目自己的库 |
+| 上传目录 | `<部署目录>/data/<上传目录名>/` | — |
 
 **访问地址**：`http://<服务器公网IP>:8765/`（**需在腾讯云控制台安全组放行 TCP 8765**，服务器本地防火墙未拦，Nginx 已监听）。
 
-**线上开关**（`/opt/score-analyzer/.env`，权限 600）：
+**线上开关**（`<部署目录>/.env`，权限 600）：
 - `SCORE_REGISTER_ENABLED=true` — 开启自助注册（当前线上）；关闭时前端隐藏注册入口并禁用「获取验证码」按钮，注册接口返回 403，但**重置密码的验证码仍可用**。
 - `SCORE_SMS_MODE=aliyun` — 阿里云短信认证真发验证码；`disabled` 会同时关掉注册和重置密码，谨慎使用。
 - 重置密码不再需要口令：`SCORE_RESET_TOKEN` 已停用并从线上 `.env` 删除（2026-11-29）。
-- 管理员账号：`phone` 见服务器 `data/admin_credentials.txt`（该文件只记账号信息，不含明文密码，权限 600）。重置密码用下面的 `set-password`。
+- 管理员账号：`phone` 见服务器 `adXXXXXX.txt`（该文件只记账号信息，不含明文密码，权限 600）。重置密码用下面的 `set-password`。
 
-**开号 / 改密**（在服务器 `/opt/score-analyzer/` 下）：
+**开号 / 改密**（在服务器 `<部署目录>/` 下）：
 ```bash
 # 用强随机初始密码（勿用示例值、勿把明文写进 shell 历史——用 read 读入变量）
 read -rs -p "初始密码: " P && echo
-./venv/bin/python admin_create_user.py create --phone 13800000000 --nickname 小明 --password "$P"
+./venv/bin/python admin_create_user.py create --phone 138XXXXXXXX --nickname 小明 --password "$P"
 ./venv/bin/python admin_create_user.py list
 read -rs -p "新密码: " P && echo
-./venv/bin/python admin_create_user.py set-password --phone 13800000000 --password "$P"
+./venv/bin/python admin_create_user.py set-password --phone 138XXXXXXXX --password "$P"
 unset P
 ```
 > 密码必须 ≥8 位且含字母和数字。直接用 `--password 明文` 会留在 `~/.bash_history` 和 `ps` 输出里。
 
-**云端视觉 API（已配置）**：阿里云百炼专属实例（OpenAI 兼容端点），模型 `qwen3-vl-plus`，密钥在服务器 `.env`。2026-11-26 实测：合成成绩表（三科分数+名次）识别全部准确。换模型/换密钥：改 `.env` 三项后 `sudo systemctl restart score-web`。当时选云端 API 的原因：本机 `qwen2.5-vl-7b` 约 6GB 权重，服务器只有 3.6G 内存，跑不动。
+**云端视觉 API（已配置）**：阿里云百炼专属实例（OpenAI 兼容端点），模型 `qwen3-vl-plus`，密钥在服务器 `.env`。2026-11-26 实测：合成成绩表（三科分数+名次）识别全部准确。换模型/换密钥：改 `.env` 三项后 `sudo systemctl restart <服务名>`。当时选云端 API 的原因：本机 `qwen2.5-vl-7b` 约 6GB 权重，服务器只有 3.6G 内存，跑不动。
 
 **运维**：
 ```bash
-sudo systemctl status score-web
-sudo journalctl -u score-web -f
-sudo systemctl restart score-web
+sudo systemctl status <服务名>
+sudo journalctl -u <服务名> -f
+sudo systemctl restart <服务名>
 sudo nginx -t && sudo systemctl reload nginx
 # 重新部署：本地打包后 scp，再 sudo bash deploy/install.sh（幂等，保留 .env）
 ```
 
-**部署产物**（`deploy/`）：`install.sh` 安装脚本、`score-web.service` systemd unit、`nginx-score.conf` + `nginx-score-limit.conf` Nginx 配置、`env.example` 环境变量模板、`smoke_online.py` 线上冒烟验收。
+**部署产物**（`deploy/`）：`install.sh` 安装脚本、`<服务名>.service` systemd unit、Nginx 配置（server + 限流两段）、`env.example` 环境变量模板、`smoke_online.py` 线上冒烟验收。
 
 **安全说明**：当前是 HTTP 明文（无域名无法上 Let's Encrypt），密码在传输层未加密，仅限家长群小范围使用。若要正式对外开放，建议绑域名 + HTTPS。Nginx 限流：登录/重置接口 30 次/分钟（按 IP），**短信验证码接口 10 次/分钟（按 IP）**——发码按条计费，应用层只按「手机号」限频，必须靠 IP 兜底防止换号刷爆短信。
 
-**凭据管理**：管理员初始密码不写进本仓库，也不留在服务器明文文件里。`data/admin_credentials.txt` 只记录账号信息，重置密码用 `admin_create_user.py set-password`（服务端执行，见该文件内的注释）。`.env` 里的密钥（短信、视觉 API）同样只存在于服务器，权限 600。
+**凭据管理**：管理员初始密码不写进本仓库，也不留在服务器明文文件里。`adXXXXXX.txt` 只记录账号信息，重置密码用 `admin_create_user.py set-password`（服务端执行，见该文件内的注释）。`.env` 里的密钥（短信、视觉 API）同样只存在于服务器，权限 600。
 
 ## 怎么跑（本地开发）
 
@@ -123,11 +123,11 @@ python app.py
 # 浏览器打开 http://127.0.0.1:8765/
 
 # 2.（可选）给账号造演示数据
-python seed_demo.py --phone 13800000000
+python seed_demo.py --phone 138XXXXXXXX
 
 # 3.（可选）把加用户体系之前的无主老数据归到自己的账号
-python migrate_legacy.py --phone 13800000000            # 预览
-python migrate_legacy.py --phone 13800000000 --apply    # 执行
+python migrate_legacy.py --phone 138XXXXXXXX            # 预览
+python migrate_legacy.py --phone 138XXXXXXXX --apply    # 执行
 ```
 
 ## 验收
@@ -140,7 +140,7 @@ python verify_users.py          # 本地 59 项（临时库 + 真实 HTTP）
 
 验收脚本本身有三个刻意的设计，比"能跑通"更重要：
 
-- **临时库隔离**：`verify_users.py` 用 `tempfile.mkdtemp` 起独立 SQLite 库 + 独立上传目录，跑完不碰真实 `data/scores.db`。验收可以反复跑、随时跑，不会污染线上数据。
+- **临时库隔离**：`verify_users.py` 用 `tempfile.mkdtemp` 起独立 SQLite 库 + 独立上传目录，跑完不碰真实业务库。验收可以反复跑、随时跑，不会污染线上数据。
 - **真实 HTTP，不是 mock**：起真实 uvicorn + `urllib` 发真实请求，走完整「Nginx→FastAPI→鉴权→DB」链路。只 mock 服务层会把鉴权链路的漏洞藏过去——早期「只改前端、后端漏校验」的坑，就是靠真实请求暴露的。
 - **验收不触发真实短信**：本地跑设 `SCORE_SMS_MODE=none`；线上冒烟只用测试号段（1380000000x 等字面量），且不打印凭据。验收本身不产生短信费、不泄露任何真实手机号。
 

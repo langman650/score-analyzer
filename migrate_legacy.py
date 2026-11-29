@@ -3,8 +3,8 @@
 加用户体系之后，之前单机版建的考试/成绩/错题默认 user_id=0，任何账号都看不到，
 避免老数据串给新注册的人。确认要把这些数据归到自己账号时跑一次：
 
-    python migrate_legacy.py --phone 13800000000          # 查看会迁多少
-    python migrate_legacy.py --phone 13800000000 --apply  # 真迁
+    python migrate_legacy.py --phone 138XXXXXXXX          # 查看会迁多少
+    python migrate_legacy.py --phone 138XXXXXXXX --apply  # 真迁
 
 手机号必须是已注册账号。
 """

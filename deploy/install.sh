@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 # 在服务器上执行：sudo bash deploy/install.sh
-# 幂等：可重复运行。只碰 /opt/score-analyzer 和 Nginx 的 score 相关配置，
-# 不修改 /opt/reconcile-agent、reconcile-web.service 或 80 端口的 reconcile server。
+# 幂等：可重复运行。只碰部署目录和 Nginx 的本项目配置，
+# 不修改旧项目目录、旧项目 service 或 80 端口的旧项目 server。
+# 部署目录/服务名/属主用户名从环境变量读取，执行前：
+#   export SCORE_APP_DIR=<部署目录> SCORE_SERVICE=<服务名> SCORE_OWNER=<用户>
 set -euo pipefail
 
-APP=/opt/score-analyzer
-SERVICE=score-web
+APP="${SCORE_APP_DIR:?请先 export SCORE_APP_DIR=<部署目录>}"
+SERVICE="${SCORE_SERVICE:?请先 export SCORE_SERVICE=<服务名>}"
+OWNER="${SCORE_OWNER:?请先 export SCORE_OWNER=<用户>}"
 
 echo "=== [1/6] 目录与权限 ==="
 mkdir -p "$APP/data/uploads" "$APP/static"
-chown -R ubuntu:ubuntu "$APP"
+chown -R "$OWNER":"$OWNER" "$APP"
 chmod 755 "$APP"
 
 echo "=== [2/6] Python venv + 依赖 ==="
@@ -18,7 +21,7 @@ if [ ! -x "$APP/venv/bin/python" ]; then
 fi
 "$APP/venv/bin/pip" install --quiet --upgrade pip
 "$APP/venv/bin/pip" install --quiet -r "$APP/requirements.txt"
-chown -R ubuntu:ubuntu "$APP/venv"
+chown -R "$OWNER":"$OWNER" "$APP/venv"
 
 echo "=== [3/6] .env（首次生成，已存在则保留）==="
 if [ ! -f "$APP/.env" ]; then
@@ -27,7 +30,7 @@ if [ ! -f "$APP/.env" ]; then
 else
   echo "  .env 已存在，保留原配置"
 fi
-chown ubuntu:ubuntu "$APP/.env"
+chown "$OWNER":"$OWNER" "$APP/.env"
 chmod 600 "$APP/.env"
 
 echo "=== [4/6] systemd ==="
@@ -35,7 +38,7 @@ cp "$APP/deploy/$SERVICE.service" "/etc/systemd/system/$SERVICE.service"
 systemctl daemon-reload
 systemctl enable "$SERVICE" >/dev/null
 
-echo "=== [5/6] Nginx（独立 8765 端口）==="
+echo "=== [5/6] Nginx（独立端口）==="
 cp "$APP/deploy/nginx-score-limit.conf" /etc/nginx/conf.d/score-limit.conf
 cp "$APP/deploy/nginx-score.conf" /etc/nginx/sites-available/score
 ln -sfn /etc/nginx/sites-available/score /etc/nginx/sites-enabled/score

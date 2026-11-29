@@ -1,15 +1,15 @@
 [Unit]
-Description=Score Analyzer Web (isolated from reconcile-web)
+Description=Score Analyzer Web (isolated from legacy service)
 After=network.target
 
 [Service]
 Type=simple
-User=ubuntu
-Group=ubuntu
-WorkingDirectory=/opt/score-analyzer
+User=<用户>
+Group=<用户>
+WorkingDirectory=<部署目录>
 Environment=PYTHONUNBUFFERED=1
-EnvironmentFile=-/opt/score-analyzer/.env
-ExecStart=/opt/score-analyzer/venv/bin/uvicorn app:app --host 127.0.0.1 --port 8766 --proxy-headers
+EnvironmentFile=-<部署目录>/.env
+ExecStart=<部署目录>/venv/bin/uvicorn app:app --host 127.0.0.1 --port 8766 --proxy-headers
 Restart=always
 RestartSec=3
 StandardOutput=journal

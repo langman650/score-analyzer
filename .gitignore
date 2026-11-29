@@ -12,7 +12,6 @@ data/
 uploads/
 
 # ---- 管理员初始凭据（绝不入库）----
-admin_credentials.txt
 *credentials*.txt
 *.env.bak-*
 
