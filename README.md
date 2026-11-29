@@ -49,13 +49,13 @@
 
 注册和重置密码都用短信验证码（`SCORE_SMS_MODE=aliyun`，阿里云「短信认证」真发）：家长在重置页输入手机号 → 收 6 位码 → 自己设新密码。验证码只验证手机号归属，不是新密码；密码哈希不可逆，原密码无法找回，只能重置。一人一码、5 分钟有效、用完即焚、输错 5 次作废、同号 60 秒 1 条 / 一天 5 条。
 
-**全局固定口令已停用**：历史上「口令 + 手机号就能改他人密码」的设计风险太高，代码不再读取 `SCORE_RESET_TOKEN`；线上 `.env` 里留着这行也无效，可删。
+**全局固定口令已停用**：历史上「口令 + 手机号就能改他人密码」的设计风险太高，代码不再读取 `SCORE_RESET_TOKEN`，线上 `.env` 里的该行已于 2026-11-29 删除。
 
 **登录防爆破**：同手机号连续输错密码 5 次锁定 15 分钟（按手机号计数，不存在的号也算），返回 429；锁定期内即使密码正确也拒绝；成功登录或密码重置后清零。计数存 `login_attempts` 表，重启服务不丢。
 
 ## 云端部署（与 reconcile-agent 完全隔离）
 
-**部署位置**：腾讯云广州 `<服务器公网IP已脱敏>`，独立目录 `/opt/score-analyzer/`，独立 venv、独立 SQLite 库、独立 systemd 服务、独立端口。不碰 `/opt/reconcile-agent`、`reconcile-web.service` 和 80 端口的 Nginx 配置。
+**部署位置**：腾讯云广州（服务器公网 IP 与 SSH 登录方式见内部运维记录，不写进仓库），独立目录 `/opt/score-analyzer/`，独立 venv、独立 SQLite 库、独立 systemd 服务、独立端口。不碰 `/opt/reconcile-agent`、`reconcile-web.service` 和 80 端口的 Nginx 配置。
 
 | 项 | 新项目（score-analyzer） | 老项目（reconcile-agent） |
 |---|---|---|
@@ -66,20 +66,25 @@
 | 数据库 | `/opt/score-analyzer/data/scores.db` | 老项目自己的库 |
 | 上传目录 | `/opt/score-analyzer/data/uploads/` | — |
 
-**访问地址**：`http://<服务器公网IP已脱敏>:8765/`（**需在腾讯云控制台安全组放行 TCP 8765**，服务器本地防火墙未拦，Nginx 已监听）。
+**访问地址**：`http://<服务器公网IP>:8765/`（**需在腾讯云控制台安全组放行 TCP 8765**，服务器本地防火墙未拦，Nginx 已监听）。
 
 **线上开关**（`/opt/score-analyzer/.env`，权限 600）：
 - `SCORE_REGISTER_ENABLED=true` — 开启自助注册（当前线上）；关闭时前端隐藏注册入口并禁用「获取验证码」按钮，注册接口返回 403，但**重置密码的验证码仍可用**。
 - `SCORE_SMS_MODE=aliyun` — 阿里云短信认证真发验证码；`disabled` 会同时关掉注册和重置密码，谨慎使用。
-- 重置密码不再需要口令：`SCORE_RESET_TOKEN` 已停用，线上 `.env` 里的旧行可忽略。
-- 管理员账号初始凭据：`/opt/score-analyzer/data/admin_credentials.txt`（权限 600），登录后请尽快改密码。
+- 重置密码不再需要口令：`SCORE_RESET_TOKEN` 已停用并从线上 `.env` 删除（2026-11-29）。
+- 管理员账号：`phone` 见服务器 `data/admin_credentials.txt`（该文件只记账号信息，不含明文密码，权限 600）。重置密码用下面的 `set-password`。
 
 **开号 / 改密**（在服务器 `/opt/score-analyzer/` 下）：
 ```bash
-./venv/bin/python admin_create_user.py create --phone 13800000000 --nickname 小明 --password Init2026
+# 用强随机初始密码（勿用示例值、勿把明文写进 shell 历史——用 read 读入变量）
+read -rs -p "初始密码: " P && echo
+./venv/bin/python admin_create_user.py create --phone 13800000000 --nickname 小明 --password "$P"
 ./venv/bin/python admin_create_user.py list
-./venv/bin/python admin_create_user.py set-password --phone 13800000000 --password NewPass2026
+read -rs -p "新密码: " P && echo
+./venv/bin/python admin_create_user.py set-password --phone 13800000000 --password "$P"
+unset P
 ```
+> 密码必须 ≥8 位且含字母和数字。直接用 `--password 明文` 会留在 `~/.bash_history` 和 `ps` 输出里。
 
 **云端视觉 API（已配置）**：阿里云百炼专属实例（OpenAI 兼容端点），模型 `qwen3-vl-plus`，密钥在服务器 `.env`。2026-11-26 实测：合成成绩表（三科分数+名次）识别全部准确。换模型/换密钥：改 `.env` 三项后 `sudo systemctl restart score-web`。当时选云端 API 的原因：本机 `qwen2.5-vl-7b` 约 6GB 权重，服务器只有 3.6G 内存，跑不动。
 
@@ -161,7 +166,6 @@ python verify_users.py          # 本地 59 项（临时库 + 真实 HTTP）
 - 当前线上是 HTTP 明文（无域名没上 HTTPS），仅限家长群小范围使用；对外开放前建议绑域名 + HTTPS。
 - 公网访问需在腾讯云安全组放行 TCP 8765。
 - 一个账号 = 一个孩子。将来「一个家长看多个孩子」再升级家庭组，V1 不做。
-> ⚠️ **管理员凭据不写在本仓库。** 初始凭据只保存在服务器 `/opt/score-analyzer/data/admin_credentials.txt`（权限 600），管理员登录后须立即改密并删除该文件。仓库、聊天记录、截图、命令行参数里都不要出现真实手机号与明文密码。
 
 ## 目录
 
