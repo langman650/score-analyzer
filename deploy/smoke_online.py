@@ -1,6 +1,8 @@
 """线上部署冒烟验收：打 http://127.0.0.1:8765/（经 Nginx）。
 在服务器上执行：python3 /tmp/score_smoke.py
 会创建 A（保留作管理员账号）和 B（验收后删除）。
+注意：文中手机号（13711112222 / 13900009001 / 13900009002 等）与密码
+      （Hack1234 / TestPass9x 等）均为测试占位值，非真实账号，仅用于验收。
 """
 import json
 import os
@@ -66,7 +68,7 @@ def main():
                 {"phone": "13711112222", "purpose": "register"})
     check("发码接口 403（不再回显验证码）", st == 403, str(d))
     st, d = req("POST", "/api/auth/reset",
-                {"phone": "13711112222", "code": "000000", "new_password": "NewPass2026"})
+                {"phone": "13711112222", "code": "000000", "new_password": "TestPass9x"})
     check("未注册手机号不能重置密码", st == 400 and "尚未注册" in d.get("detail", ""), str(d))
 
     print("\n[3] 管理员预置账号能力（用测试号，不碰真实账号）")
@@ -122,7 +124,7 @@ def main():
 
     print("\n[5] 重置密码（短信验证码；真发短信需人工收码，这里只验接口契约）")
     st, d = req("POST", "/api/auth/reset",
-                {"phone": phone_b, "code": "000000", "new_password": "NewPass2026"})
+                {"phone": phone_b, "code": "000000", "new_password": "TestPass9x"})
     check("无有效验证码时重置被拒", st == 400, str(d))
     st, d = req("POST", "/api/auth/login", {"phone": phone_b, "password": pwd_b})
     check("原密码仍可登录（未被错误重置）", st == 200, str(d))
