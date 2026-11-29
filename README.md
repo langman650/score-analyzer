@@ -218,7 +218,7 @@ python verify_users.py          # 本地 59 项（临时库 + 真实 HTTP）
 后续规划与待办都在 [GitHub Issues](https://github.com/langman650/score-analyzer/issues)，按优先级：
 
 - **安全加固**：[#3 绑域名上 HTTPS](https://github.com/langman650/score-analyzer/issues/3)（当前 HTTP 明文，密码/验证码未加密传输）
-- **产品功能（P1）**：[#5 多孩管理](https://github.com/langman650/score-analyzer/issues/5) · [#6 班级均分对比线](https://github.com/langman650/score-analyzer/issues/6) · [#8 错题知识点打标](https://github.com/langman650/score-analyzer/issues/8) · [#7 错题重练](https://github.com/langman650/score-analyzer/issues/7)
+- **产品功能（P1）**：[#5 多孩管理](https://github.com/langman650/score-analyzer/issues/5) · [#6 班级均分对比线](https://github.com/langman650/score-analyzer/issues/6) · [#8 知识点标签批量复核](https://github.com/langman650/score-analyzer/issues/8) · [#7 错题重练](https://github.com/langman650/score-analyzer/issues/7)
 - **信任兑现**：[#4 数据导出备份](https://github.com/langman650/score-analyzer/issues/4)（「数据永远在家长手里」要靠可导出兑现）
 - **已知缺陷**：[#1 reset 字段名误导（F7）](https://github.com/langman650/score-analyzer/issues/1) · [#2 名次为空不判警戒线](https://github.com/langman650/score-analyzer/issues/2)
 
