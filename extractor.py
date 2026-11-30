@@ -140,20 +140,21 @@ def _call_vision_with_retry(prompt: str, img: str, mime: str, retries: int = 1):
     parsed = _parse_json_fence(raw)
     if parsed is not None or retries <= 0:
         return parsed, raw
-    # 重试：明确要求把上一次输出改写成严格 JSON。同时允许更大的 max_tokens，
-    # 防止上一轮因为「输出太长被截断」导致 JSON 不完整（截断不是格式问题，改写法救不回来）。
+    # 重试：明确要求把上一次输出改写成严格 JSON。同时给更大的 max_tokens，
+    # 防止上一轮真因「输出太长被截断」而 JSON 不完整。
     fix_prompt = (prompt + "\n\n你上一次的输出不是合法 JSON，无法解析。"
-                  "请只输出一个合法 JSON（字符串内不要换行、不要尾逗号、用英文双引号），"
+                  "请只输出一个合法 JSON：字符串内绝对不要换行（需要分步就用分号隔开）、"
+                  "不要尾逗号、用英文双引号做字符串边界，"
                   "不要任何解释、不要代码块标记、不要引号外的文字。"
                   "如果内容太长，宁可先列前几道题、保证 JSON 完整闭合，也不要写一半被截断。")
     try:
-        raw = _call_vision(fix_prompt, img, mime, max_tokens=4096)
+        raw = _call_vision(fix_prompt, img, mime, max_tokens=8192)
     except Exception:
         return None, raw
     return _parse_json_fence(raw), raw
 
 
-def _call_api(prompt: str, image_b64: str, mime: str, max_tokens: int = 4096) -> str:
+def _call_api(prompt: str, image_b64: str, mime: str, max_tokens: int = 6144) -> str:
     """通用 OpenAI 兼容 /chat/completions 视觉请求。覆盖阿里云百炼、腾讯云混元、
     以及绝大多数第三方 OpenAI 兼容端点。用 stdlib urllib，不引额外依赖。"""
     ok, msg = config.vision_ready()
@@ -192,7 +193,7 @@ def _call_api(prompt: str, image_b64: str, mime: str, max_tokens: int = 4096) ->
         raise RuntimeError(f"视觉 API 响应格式异常：{str(data)[:300]}") from e
 
 
-def _call_ollama(prompt: str, image_b64: str, max_tokens: int = 4096) -> str:
+def _call_ollama(prompt: str, image_b64: str, max_tokens: int = 6144) -> str:
     """本机 Ollama /api/generate（images 要纯 base64，不带 data URL 前缀）。"""
     payload = {
         "model": config.OLLAMA_VISION_MODEL,
@@ -211,11 +212,12 @@ def _call_ollama(prompt: str, image_b64: str, max_tokens: int = 4096) -> str:
     return data.get("response", "")
 
 
-def _call_vision(prompt: str, image_b64: str, mime: str, max_tokens: int = 4096) -> str:
+def _call_vision(prompt: str, image_b64: str, mime: str, max_tokens: int = 6144) -> str:
     """按配置的后端调用视觉模型，返回模型输出文本。失败抛异常，由上层兜底。
 
-    max_tokens 默认 4096：错题长文本（题干 + 手写作答 + 解题过程）很容易超过 2048，
-    输出会被截断成不完整 JSON，这里放宽上限；不够时重试路径还会再抬到 4096。
+    max_tokens 默认 6144：错题长文本（题干 + 手写作答 + 分步解题过程）容易超 4096，
+    放宽上限减少真截断；重试路径再抬到 8192。max_tokens 只是上限，不实际消耗就不多花钱。
+    即便真截断，_parse_json_fence 的 _repair_json 也会补全括号，救回前面完整的题目。
     """
     if config.VISION_BACKEND == "api":
         return _call_api(prompt, image_b64, mime, max_tokens)
@@ -318,55 +320,113 @@ def _parse_json_fence(text: str):
 
     视觉模型有时不严格遵循「只输出对象」的要求，可能输出 [ {...} ] 数组包对象，
     或 { "scores": [...] }。这里兼容两种：先试对象，再试数组。
-    解析失败时做一轮容错清洗（去尾逗号、去注释、去 BOM），尽量救回来。
+    解析失败时逐级容错：原样 → 基础清洗 → 状态机修复（裸换行/中文标点/截断补全）。
     """
     if not text:
         return None
     text = text.strip().lstrip("\ufeff")
     m = re.search(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", text, re.S)
     if m:
-        candidate = m.group(1)
+        candidates = [m.group(1)]
     else:
-        candidate = None
+        candidates = []
         for open_ch, close_ch in (("{", "}"), ("[", "]")):
             s = text.find(open_ch)
+            if s == -1:
+                continue
             e = text.rfind(close_ch)
-            if s != -1 and e != -1 and e > s:
-                candidate = text[s:e + 1]
-                break
-    if not candidate:
-        return None
-    try:
-        return json.loads(candidate)
-    except json.JSONDecodeError:
-        pass
-    # 容错清洗后重试
-    cleaned = _sanitize_json(candidate)
-    if cleaned is not None:
-        try:
-            return json.loads(cleaned)
-        except json.JSONDecodeError:
-            return None
+            if e > s:
+                candidates.append(text[s:e + 1])
+            # 输出被截断时没有结尾闭合符：从开头一路取到末尾，交给 _repair_json 补全
+            candidates.append(text[s:])
+    for cand in candidates:
+        for fix in (lambda x: x, _sanitize_json, _repair_json):
+            repaired = fix(cand)
+            if not repaired:
+                continue
+            try:
+                return json.loads(repaired)
+            except (json.JSONDecodeError, ValueError):
+                continue
     return None
 
 
 def _sanitize_json(s: str):
-    """对模型输出的「接近合法但有小瑕疵」的 JSON 做清洗，返回可解析的字符串或 None。
+    """基础清洗（保守，不碰字符串内容）：去尾逗号、去行首 // 和 # 注释。
 
-    处理：去掉 JSON 对象/数组内部的尾逗号（},] / ,} / ,]）、去掉 // 和 # 注释行、
-    把中文逗号/引号等常见误用恢复成英文。只做保守替换，不强行拆解字符串。
+    注意：这里**绝不**把中文引号 “ ” 换成英文引号 —— 题目/解题过程里普遍有中文引号，
+    一旦替换就会被 JSON 当成字符串结束符，把本来合法的输出破坏掉（曾踩此坑）。
+    中文标点的归一化交给 _repair_json，且只作用于字符串外部（JSON 结构位置）。
     """
     if not s:
         return None
-    out = s
-    # 1) 去尾逗号： , 后面紧跟 } 或 ]
-    out = re.sub(r",\s*([}\]])", r"\1", out)
-    # 2) 去 // 行注释 与 # 行注释（只处理行首/独立行，避免误删字符串里的 #）
-    out = re.sub(r"^\s*//[^\n]*", "", out, flags=re.M)
-    out = re.sub(r"^\s*#[^\n]*", "", out, flags=re.M)
-    # 3) 中文标点恢复（键名/值附近常见的全角冒号、逗号、引号）
-    out = out.replace("：", ":").replace("，", ",").replace("“", '"').replace("”", '"')
-    return out if out != s else s
+    out = re.sub(r",\s*([}\]])", r"\1", s)          # 去尾逗号
+    out = re.sub(r"^\s*//[^\n]*", "", out, flags=re.M)  # 去 // 注释行
+    out = re.sub(r"^\s*#[^\n]*", "", out, flags=re.M)   # 去 # 注释行
+    return out
+
+
+def _repair_json(s: str) -> str | None:
+    """状态机修复三类常见瑕疵，尽量把「接近 JSON」的输出救回来：
+
+    1. 字符串值里的裸换行/制表符（JSON 不允许）——转义成 \\n / \\t。视觉模型写
+       solution 分步过程时经常直接换行，这是解析失败的高频原因。
+    2. 字符串外部的中文冒号/逗号（模型误用做 JSON 结构符）——转英文。
+       只在字符串外做，字符串内部的中文标点原样保留（是题目内容）。
+    3. 输出被 max_tokens 截断、末尾缺闭合的 " } ] ——按未闭合栈补全。
+       截断多发生在最后一道题的 solution 中途，补全后前面完整的题目仍能入库。
+    """
+    if not s:
+        return None
+    out = []
+    in_string = False
+    escape = False
+    stack = []  # 存放未闭合的 '{' 或 '['
+    for ch in s:
+        if in_string:
+            if escape:
+                out.append(ch); escape = False; continue
+            if ch == "\\":
+                out.append(ch); escape = True; continue
+            if ch == '"':
+                out.append(ch); in_string = False; continue
+            # 字符串内的裸控制字符必须转义，否则 json.loads 直接报错
+            if ch == "\n":
+                out.append("\\n"); continue
+            if ch == "\r":
+                out.append("\\r"); continue
+            if ch == "\t":
+                out.append("\\t"); continue
+            if ord(ch) < 0x20:
+                out.append("\\u%04x" % ord(ch)); continue
+            out.append(ch)
+        else:
+            if ch == '"':
+                in_string = True; out.append(ch); continue
+            if ch in "{[":
+                stack.append(ch); out.append(ch); continue
+            if ch in "}]":
+                if stack:
+                    stack.pop()
+                out.append(ch); continue
+            # 字符串外的中文结构标点 → 英文（字符串内的中文标点不动）
+            if ch == "：":
+                out.append(":"); continue
+            if ch == "，":
+                out.append(","); continue
+            out.append(ch)
+    # 截断在字符串中间：先补引号闭合
+    if in_string:
+        out.append('"')
+    # 去掉末尾悬空逗号
+    while out and out[-1].strip() == "":
+        out.pop()
+    if out and out[-1] == ",":
+        out.pop()
+    # 按未闭合栈逆序补全括号
+    for ch in reversed(stack):
+        out.append("}" if ch == "{" else "]")
+    return "".join(out)
 
 
 # ---------------------------------------------------------------- 成绩表提取

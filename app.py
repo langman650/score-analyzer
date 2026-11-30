@@ -604,9 +604,12 @@ def _extract_with(path: str, kind: str) -> dict:
     except Exception as e:  # Ollama 挂了/超时等，返回统一错误结构
         return {"ok": False, "error": _friendly_vision_error(e)}
     if not r.get("ok"):
-        # 识别失败时把原因和模型原始输出写进 journal，事后不用去翻 tmp 图片
+        # 识别失败时把原因和模型原始输出写进 journal，事后不用去翻 tmp 图片。
+        # 原始输出最多记 1200 字：以前只记 300 字，多次把「看着像截断」误判成
+        # max_tokens 不够，其实是日志自己截断了，真正原因（裸换行/中文引号）藏在后面。
+        raw = r.get("raw") or ""
         print(f"[提取失败] {kind} 图片={path.rsplit('/', 1)[-1]} "
-              f"原因={r.get('error')} 原始输出={(r.get('raw') or '')[:300]!r}",
+              f"原因={r.get('error')} 原始长度={len(raw)} 原始输出={raw[:1200]!r}",
               flush=True)
     return r
 
