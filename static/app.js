@@ -1286,13 +1286,17 @@ function _getCheckedMistakes() {
   return idxs.map(i => _mistakeList[i]).filter(Boolean);
 }
 
-// 取一张原题图转 dataURL（带 token 鉴权；失败返回空串，不阻断导出）
+// 取一张原题图转 dataURL（带 token 鉴权；失败/超时返回空串，不阻断导出）
 async function _thumbToDataURL(path) {
   if (!path) return '';
   try {
     const token = localStorage.getItem(TOKEN_KEY);
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 10000);  // 单张最多等 10 秒，超时放弃该图
     const resp = await fetch('/api/upload-thumb?path=' + encodeURIComponent(path),
-      token ? { headers: { 'Authorization': 'Bearer ' + token } } : {});
+      Object.assign({ signal: ctrl.signal },
+        token ? { headers: { 'Authorization': 'Bearer ' + token } } : {}));
+    clearTimeout(timer);
     if (!resp.ok) return '';
     const blob = await resp.blob();
     return await new Promise((resolve) => {
@@ -1317,15 +1321,16 @@ async function exportMistakePDF() {
     const ts = now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0') + '-' +
       String(now.getDate()).padStart(2, '0');
 
-    // 逐题取原题图（并行），带图导出
-    const cards = [];
-    for (let i = 0; i < items.length; i++) {
-      const m = items[i];
-      const img = await _thumbToDataURL(m.question_image);
+    // 并行取所有原题图（不再逐题串行），每张独立超时，快的先好、慢的放弃
+    const imgs = await Promise.all(items.map(m => _thumbToDataURL(m.question_image)));
+
+    // 组装每道题的卡片
+    const cards = items.map((m, i) => {
+      const img = imgs[i];
       const block = (label, val) => val
         ? `<div class="mq-row"><span class="mq-label">${label}</span><span class="mq-val">${esc(val)}</span></div>`
         : '';
-      cards.push(`
+      return `
         <div class="mq-card">
           <div class="mq-head"><b>第 ${esc(m.question_no || '—')} 题</b><span class="mq-tag">${esc(m.subject || '')}</span></div>
           ${img ? `<div class="mq-img"><img src="${img}" alt="原题"></div>` : ''}
@@ -1335,8 +1340,8 @@ async function exportMistakePDF() {
           ${block('你的答案', m.student_answer)}
           ${block('正确答案', m.correct_answer)}
           ${block('解题过程', m.solution || m.ai_solution)}
-        </div>`);
-    }
+        </div>`;
+    });
 
     const box = $('report-pdf');
     box.innerHTML = `
