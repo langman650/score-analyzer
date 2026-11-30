@@ -22,14 +22,24 @@ async function api(path, opts = {}) {
   const headers = Object.assign({}, opts.headers || {});
   const token = localStorage.getItem(TOKEN_KEY);
   if (token) headers['Authorization'] = 'Bearer ' + token;
+  const ctrl = opts.timeout ? new AbortController() : null;
+  let timer = null;
+  if (ctrl) {
+    timer = setTimeout(() => ctrl.abort(), opts.timeout);
+  }
   let r;
   try {
-    r = await fetch(path, Object.assign({}, opts, { headers }));
+    r = await fetch(path, Object.assign({}, opts, { headers, signal: ctrl ? ctrl.signal : undefined }));
   } catch (e) {
+    if (ctrl && (e.name === 'AbortError' || (e.name === 'TimeoutError'))) {
+      throw new Error('识别超时：服务响应太慢，请稍后重试');
+    }
     // fetch 本身抛错（断网 / 服务器连不上 / 请求被拦截 / 超时），给可读提示而非一句 "Failed to fetch"
     throw new Error('网络请求失败：' + (navigator.onLine === false
       ? '当前处于离线状态，请检查网络连接'
       : '无法连接服务器（可能网络断开或服务未启动）'));
+  } finally {
+    if (timer) clearTimeout(timer);
   }
   if (r.status === 401) {
     // 认证接口自身的 401 是「账号或密码不对」之类的正常业务错误，要原样吐给登录框显示，
@@ -382,7 +392,7 @@ function bindDrop(dropId, fileId, previewsId, onFiles) {
       refresh();
       // 删除后：有剩余图片就重新识别，清空就清掉结果和状态
       if (files.length) {
-        showDropStatus(drop, `正在识别 ${files.length} 张照片，请稍候（约 5–20 秒）…`, 'loading');
+        showDropStatus(drop, `正在识别 ${files.length} 张照片，请稍候…`, 'loading');
         onFiles(files.slice());
       } else {
         clearDropStatus(drop);
@@ -410,7 +420,7 @@ function bindDrop(dropId, fileId, previewsId, onFiles) {
       showDropStatus(drop, META.vision_message || '照片识别暂未启用，请联系管理员', 'err');
       return;
     }
-    showDropStatus(drop, `正在识别 ${files.length} 张照片，请稍候（约 5–20 秒）…`, 'loading');
+    showDropStatus(drop, `正在识别 ${files.length} 张照片，已等待 0 秒…`, 'loading');
     onFiles(files);
   }
 
@@ -430,26 +440,56 @@ function bindDrop(dropId, fileId, previewsId, onFiles) {
 }
 
 // 上传框内的状态提示（识别中 / 成功 / 失败），避免用 alert（会被部分浏览器拦截）
-function showDropStatus(drop, text, kind) {
+// kind: '' | 'loading' | 'ok' | 'err'；retry 传回调则在失败条上渲染「重试」按钮
+function showDropStatus(drop, text, kind, retry) {
   let el = drop.querySelector('.drop-status');
   if (!el) {
     el = document.createElement('div');
     el.className = 'drop-status';
     drop.appendChild(el);
   }
-  el.textContent = text || '';
   el.className = 'drop-status' + (kind ? ' ' + kind : '');
+  el.textContent = '';
+  const span = document.createElement('span');
+  span.textContent = text || '';
+  el.appendChild(span);
+  if (kind === 'err' && retry) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'drop-retry';
+    btn.textContent = '重试';
+    btn.addEventListener('click', () => { el.remove(); retry(); });
+    el.appendChild(btn);
+  }
 }
 function clearDropStatus(drop) {
   const el = drop.querySelector('.drop-status');
   if (el) el.remove();
 }
 
-async function uploadFile(path, fileOrFiles) {
+async function uploadFile(path, fileOrFiles, timeoutMs) {
   const fd = new FormData();
   const arr = Array.isArray(fileOrFiles) ? fileOrFiles : [fileOrFiles];
   arr.forEach(f => fd.append('files', f, f.name));
-  return api(path, { method: 'POST', body: fd });
+  return api(path, { method: 'POST', body: fd, timeout: timeoutMs });
+}
+
+// 识别请求统一封装：动态进度计时 + 超时保护。返回识别结果对象（失败抛错由调用方处理）。
+// 视觉 API 慢，单张约 10~20 秒；多张并行。这里超时取 150s，覆盖后端单张 120s 上限，
+// 避免「无限转圈」或「卡住」却无任何提示。
+async function runVision(drop, files, path) {
+  const total = files.length;
+  const t0 = Date.now();
+  let timer = setInterval(() => {
+    const sec = Math.round((Date.now() - t0) / 1000);
+    const hint = sec >= 25 ? '（图片较多/服务繁忙时会更慢，请耐心等待）' : '';
+    showDropStatus(drop, `正在识别 ${total} 张照片，已等待 ${sec} 秒…${hint}`, 'loading');
+  }, 1000);
+  try {
+    return await uploadFile(path, files, 150000);
+  } finally {
+    clearInterval(timer);
+  }
 }
 
 // ============ 成绩曲线 ============
@@ -458,10 +498,11 @@ bindDrop('score-drop', 'score-file', 'score-previews', async (files) => {
   const drop = $('score-drop');
   $('score-extract-result').classList.add('hidden');
   try {
-    const d = await uploadFile('/api/extract/scores', files);
+    const d = await runVision(drop, files, '/api/extract/scores');
     if (!d.ok) {
       clearDropStatus(drop);
-      showDropStatus(drop, '识别失败：' + (d.error || '未知错误'), 'err');
+      showDropStatus(drop, '识别失败：' + (d.error || '未知错误'), 'err',
+        () => doExtractScores(drop));
       return;
     }
     $('exam-name').value = d.exam_name || '';
@@ -481,9 +522,40 @@ bindDrop('score-drop', 'score-file', 'score-previews', async (files) => {
     $('score-extract-result').scrollIntoView({ behavior: 'smooth', block: 'start' });
   } catch (e) {
     clearDropStatus(drop);
-    showDropStatus(drop, '识别失败：' + e.message, 'err');
+    showDropStatus(drop, '识别失败：' + e.message, 'err', () => doExtractScores(drop));
   }
 });
+
+// 失败重试：用当前已选文件重新走一遍识别（不重新选图）
+async function doExtractScores(drop) {
+  const files = drop._getFiles();
+  if (!files || !files.length) { clearDropStatus(drop); return; }
+  $('score-extract-result').classList.add('hidden');
+  showDropStatus(drop, `正在识别 ${files.length} 张照片，已等待 0 秒…`, 'loading');
+  try {
+    const d = await runVision(drop, files, '/api/extract/scores');
+    if (!d.ok) {
+      clearDropStatus(drop);
+      showDropStatus(drop, '识别失败：' + (d.error || '未知错误'), 'err', () => doExtractScores(drop));
+      return;
+    }
+    $('exam-name').value = d.exam_name || '';
+    $('exam-date').value = d.exam_date || '';
+    markDateMissing(!d.exam_date);
+    renderScoreTable(d.scores);
+    _pendingThumb = d.thumbnail || '';
+    showThumbPreview(_pendingThumb);
+    clearDropStatus(drop);
+    let okMsg = '识别成功，共 ' + (d.scores || []).length + ' 科，请核对后入库';
+    if (d._partial_errors && d._partial_errors.length) okMsg += '（其中 ' + d._partial_errors.length + ' 张未识别出成绩）';
+    showDropStatus(drop, okMsg, 'ok');
+    $('score-extract-result').classList.remove('hidden');
+    $('score-extract-result').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  } catch (e) {
+    clearDropStatus(drop);
+    showDropStatus(drop, '识别失败：' + e.message, 'err', () => doExtractScores(drop));
+  }
+}
 
 let _pendingThumb = '';   // 识别成功后暂存的缩略图相对路径，入库时随 payload 写进考试
 
@@ -900,11 +972,12 @@ bindDrop('mistake-drop', 'mistake-file', 'mistake-previews', async (files) => {
   const drop = $('mistake-drop');
   $('mistake-extract-result').classList.add('hidden');
   try {
-    const d = await uploadFile('/api/extract/mistakes', files);
+    const d = await runVision(drop, files, '/api/extract/mistakes');
     if (!d.ok) {
       clearDropStatus(drop);
       $('mistake-result-msg').textContent = '识别失败：' + (d.error || '未知错误');
       $('mistake-result-msg').classList.remove('hidden');
+      showDropStatus(drop, '识别失败：' + (d.error || '未知错误'), 'err', () => doExtractMistakes(drop));
       return;
     }
     await loadExamOptions();
@@ -931,8 +1004,50 @@ bindDrop('mistake-drop', 'mistake-file', 'mistake-previews', async (files) => {
     clearDropStatus(drop);
     $('mistake-result-msg').textContent = '识别失败：' + e.message;
     $('mistake-result-msg').classList.remove('hidden');
+    showDropStatus(drop, '识别失败：' + e.message, 'err', () => doExtractMistakes(drop));
   }
 });
+
+// 失败重试：用当前已选文件重新识别错题
+async function doExtractMistakes(drop) {
+  const files = drop._getFiles();
+  if (!files || !files.length) { clearDropStatus(drop); return; }
+  $('mistake-extract-result').classList.add('hidden');
+  $('mistake-result-msg').classList.add('hidden');
+  showDropStatus(drop, `正在识别 ${files.length} 张照片，已等待 0 秒…`, 'loading');
+  try {
+    const d = await runVision(drop, files, '/api/extract/mistakes');
+    if (!d.ok) {
+      clearDropStatus(drop);
+      $('mistake-result-msg').textContent = '识别失败：' + (d.error || '未知错误');
+      $('mistake-result-msg').classList.remove('hidden');
+      showDropStatus(drop, '识别失败：' + (d.error || '未知错误'), 'err', () => doExtractMistakes(drop));
+      return;
+    }
+    await loadExamOptions();
+    _mistakeRows = d.mistakes || [];
+    if (!_mistakeRows.length) {
+      clearDropStatus(drop);
+      $('mistake-result-msg').textContent = '这张照片没识别出错题（可能是全对，或不是试卷）';
+      $('mistake-result-msg').classList.remove('hidden');
+      return;
+    }
+    clearDropStatus(drop);
+    let okMsg = '识别成功，共 ' + _mistakeRows.length + ' 道错题，请核对后入库';
+    if (d._partial_errors && d._partial_errors.length) okMsg += '（其中 ' + d._partial_errors.length + ' 张未识别出错题）';
+    showDropStatus(drop, okMsg, 'ok');
+    $('mistake-result-msg').classList.add('hidden');
+    $('mistake-extract-result').classList.remove('hidden');
+    renderMistakeTable(_mistakeRows);
+    requestAnimationFrame(refitAutosize);
+    $('mistake-extract-result').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  } catch (e) {
+    clearDropStatus(drop);
+    $('mistake-result-msg').textContent = '识别失败：' + e.message;
+    $('mistake-result-msg').classList.remove('hidden');
+    showDropStatus(drop, '识别失败：' + e.message, 'err', () => doExtractMistakes(drop));
+  }
+}
 
 let _mistakeRows = [];
 function renderMistakeTable(items) {

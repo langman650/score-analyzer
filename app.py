@@ -32,6 +32,7 @@ import re
 import shutil
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import auth
 import db
@@ -530,15 +531,22 @@ def _extract_multi(user_id: int, files: list[UploadFile], kind: str) -> dict:
       - 只对「成绩单」保留缩略图（错题图不保留，只留文字结果），缩略图路径随结果返回，
         入库时由前端带上写进 exams.image。
       - Pillow 缺失时降级：保留原图不删（宁可占点空间也不丢图）。"""
+    # 先统一存盘（uuid 文件名，线程安全），再并发识别：多张图并行调视觉 API，
+    # 总耗时从「张数×单张耗时」降到「约等于单张耗时」，避免多图串行撞上 Nginx 180s 超时。
+    saved = [(f, _save_upload(user_id, f)) for f in files]
+    results = []
+    if len(saved) == 1:
+        results.append((saved[0][1], _extract_with(saved[0][1], kind)))
+    else:
+        with ThreadPoolExecutor(max_workers=min(len(saved), 5)) as pool:
+            futures = [pool.submit(_extract_with, path, kind) for _, path in saved]
+            results = [(saved[i][1], futures[i].result()) for i in range(len(saved))]
+
     merged = None
     errors = []
-    ok_count = 0
     thumbnail = ""  # 只对成绩单保留一张缩略图（多张取第一张识别成功的）
-    for f in files:
-        path = _save_upload(user_id, f)
-        r = _extract_with(path, kind)
+    for path, r in results:
         if r.get("ok"):
-            ok_count += 1
             if kind == "scores" and not thumbnail:
                 thumbnail = _make_thumbnail(user_id, path)
                 # 生成缩略图成功后删原图；失败则保留原图兜底
