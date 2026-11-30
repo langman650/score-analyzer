@@ -36,7 +36,7 @@ import uuid
 import auth
 import db
 import config
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -315,16 +315,32 @@ def admin_create_user(request: Request, payload: dict):
 # ---------------------------------------------------------------- 意见建议收集
 
 @app.post("/api/suggest")
-def suggest(request: Request, payload: dict):
+async def suggest(request: Request, content: str = Form(""),
+                  images: list[UploadFile] = File(default=[])):
     """用户意见/建议：追加写入 suggests 文件，作为收集需求的渠道。
-    记录 时间 / 用户手机号 / 昵称 / 内容，一行一条 JSON，方便后面 grep 分析。"""
+    支持附带截图（最多 3 张，压缩成缩略图存 thumb/，不保留原图）。
+    记录 时间 / 用户手机号 / 昵称 / 内容 / 图片路径列表，一行一条 JSON，方便 grep 分析。"""
     user = _bearer(request)
-    content = (payload.get("content") or "").strip()
+    content = (content or "").strip()
     if not content:
         _err(400, "意见内容不能为空")
     if len(content) > 2000:
         _err(400, "意见内容过长（最多 2000 字）")
-    import datetime
+    if len(images) > 3:
+        _err(400, "一次最多附 3 张截图")
+    # 压缩每张图：先存 tmp 再压成 thumb/ 缩略图，成功就删 tmp 原图（和错题图一致，只留缩略图）
+    img_paths = []
+    for img in images:
+        if not (img.filename or "").strip():
+            continue  # 空文件跳过
+        tmp = _save_upload(user["id"], img)
+        rel = _make_thumbnail(user["id"], tmp)
+        if rel:
+            img_paths.append(rel)
+        try:
+            os.unlink(tmp)  # 原图不留：无论压缩成败都删，避免 tmp 堆积（有 _cleanup_tmp 兜底）
+        except OSError:
+            pass
     import json as _json
     config.SUGGEST_FILE.parent.mkdir(parents=True, exist_ok=True)
     record = {
@@ -333,6 +349,7 @@ def suggest(request: Request, payload: dict):
         "phone": user["phone"],
         "nickname": user["nickname"],
         "content": content,
+        "images": img_paths,
     }
     with config.SUGGEST_FILE.open("a", encoding="utf-8") as f:
         f.write(_json.dumps(record, ensure_ascii=False) + "\n")
@@ -359,6 +376,23 @@ def admin_list_suggests(request: Request):
         pass  # 文件读不到就当没意见，不报错
     items.reverse()  # 最新在前
     return {"suggests": items}
+
+
+@app.get("/api/admin/suggest-image")
+def admin_suggest_image(request: Request, uid: str, path: str):
+    """管理员查看意见里的贴图：按「提交者 user_id + 相对路径」取图。
+    仅管理员可用（意见图片存在各自家长的目录下，家长侧走 /api/upload-thumb 只拿得到自己的）。
+    双重防穿越：uid 必须是纯数字、path 必须 thumb/ 前缀且 resolve 后仍落在该用户 uploads 目录内。"""
+    _require_admin(request)
+    if not uid or not uid.isdigit():
+        _err(404, "图片不存在")
+    if not path or not path.startswith("thumb/"):
+        _err(404, "图片路径非法")
+    base = (config.UPLOAD_DIR / uid).resolve()
+    p = (config.UPLOAD_DIR / uid / path).resolve()
+    if not str(p).startswith(str(base)) or not p.is_file():
+        _err(404, "图片不存在")
+    return FileResponse(p, media_type="image/jpeg")
 
 
 # ---------------------------------------------------------------- 提取（不落库，原图按用户隔离）
@@ -407,6 +441,34 @@ def _make_thumbnail(user_id: int, src_path: str) -> str:
         return f"thumb/{name}"
     except Exception as exc:  # 图损坏等，降级不抛
         print(f"[缩略图] 生成失败 {src_path}: {exc}", flush=True)
+        return ""
+
+
+def _crop_question_image(user_id: int, src_path: str, bbox: list[int]) -> str:
+    """按 bbox（0~1000 归一化坐标）从原图裁出题目区域，压缩存 thumb/，返回相对路径。
+    裁剪失败/bbox 越界时返回 ''（调用方降级为不显示图，不报错、不阻断入库）。"""
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        return ""
+    try:
+        with Image.open(src_path) as im:
+            im = ImageOps.exif_transpose(im)
+            w, h = im.size
+            x1, y1, x2, y2 = bbox
+            # 归一化 0~1000 → 像素坐标；clamp 到图内，避免越界
+            px1 = max(0, min(w - 1, int(round(x1 * w / 1000))))
+            py1 = max(0, min(h - 1, int(round(y1 * h / 1000))))
+            px2 = max(px1 + 1, min(w, int(round(x2 * w / 1000))))
+            py2 = max(py1 + 1, min(h, int(round(y2 * h / 1000))))
+            crop = im.crop((px1, py1, px2, py2)).convert("RGB")
+            dest_dir = config.UPLOAD_DIR / str(user_id) / "thumb"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            name = f"{uuid.uuid4().hex}.jpg"
+            crop.save(dest_dir / name, "JPEG", quality=THUMB_QUALITY, optimize=True)
+        return f"thumb/{name}"
+    except Exception as exc:
+        print(f"[错题抠图] 裁剪失败 {src_path} bbox={bbox}: {exc}", flush=True)
         return ""
 
 
@@ -489,7 +551,10 @@ def _extract_multi(user_id: int, files: list[UploadFile], kind: str) -> dict:
                     # 没缩略图就别删原图（Pillow 缺失时原图是唯一可看的版本）
                     pass
             else:
-                # 错题图 / 非首张成绩图：不保留，直接删原图
+                # 错题图：对每条带 bbox 的错题裁出题目原图存 thumb/，再删原图
+                for m in r.get("mistakes", []):
+                    if m.get("bbox"):
+                        m["question_image"] = _crop_question_image(user_id, path, m["bbox"])
                 try:
                     os.unlink(path)
                 except OSError:
@@ -827,13 +892,26 @@ def curve(request: Request, subject: str | None = None):
 
 @app.post("/api/mistakes/confirm")
 def confirm_mistakes(payload: dict, request: Request):
-    """确认错题入库：exam_id + subject + items[]（用户已在确认页核对/修改过）。"""
+    """确认错题入库：exam_id（已有考试）或 exam_name（新建空考试）+ subject + items[]。
+    用户没有建过任何考试时，允许直接填考试名新建一个空考试（只挂错题、无成绩），
+    避免「错题必须挂在已有考试下、但又没有考试可挂」的死锁。"""
     user = _bearer(request)
     exam_id = payload.get("exam_id")
+    exam_name = (payload.get("exam_name") or "").strip()
     subject = (payload.get("subject") or "").strip()
     items = payload.get("items") or []
-    if not exam_id or not subject or not items:
-        _err(400, "缺 exam_id / subject / items")
+    if not subject or not items:
+        _err(400, "缺 subject / items")
+    if not exam_id and not exam_name:
+        _err(400, "请选择已有考试，或输入新考试名称")
+    # 新建空考试：只建考试不录成绩（成绩后续可单独录入）
+    if exam_name and not exam_id:
+        if len(exam_name) > 40:
+            _err(400, "考试名最长 40 个字符")
+        # 同名同日期的考试已存在则直接复用，避免错题散到两个同名考试里
+        today = datetime.date.today().strftime("%Y-%m-%d")
+        dup = db.find_exam(user["id"], exam_name, today)
+        exam_id = dup["id"] if dup else db.add_exam(user["id"], exam_name, today)
     if not db.get_exam(user["id"], int(exam_id)):
         _err(403, "该考试不存在或不是你的数据")
     n = db.add_mistakes(user["id"], int(exam_id), subject, items, status="confirmed")

@@ -120,6 +120,7 @@ def init_db() -> None:
             knowledge_point TEXT,                    -- 知识点
             correct_answer TEXT,                     -- 正确答案（提取，可空）
             solution       TEXT,                     -- 解题过程/思路（数理化，提取，可空）
+            question_image TEXT,                     -- 题目原图（从试卷按 bbox 裁出的缩略图相对路径，可空）
             status         TEXT DEFAULT 'pending',   -- pending 待确认 / confirmed 已确认
             created_at     TEXT NOT NULL
         );
@@ -146,6 +147,7 @@ def init_db() -> None:
         # 错题新字段：正确答案 + 解题过程（老库补列）
         _ensure_column(c, "mistakes", "correct_answer", "TEXT")
         _ensure_column(c, "mistakes", "solution", "TEXT")
+        _ensure_column(c, "mistakes", "question_image", "TEXT")
         # V2：AI 补写的解题过程（与人工确认过的 solution 分开存，不覆盖）
         _ensure_column(c, "mistakes", "ai_solution", "TEXT")
         _ensure_column(c, "mistakes", "ai_solution_status", "TEXT")
@@ -579,12 +581,12 @@ def add_mistakes(user_id: int, exam_id: int, subject: str, items: list[dict],
         for it in items:
             c.execute(
                 "INSERT INTO mistakes(user_id,exam_id,subject,question_no,question_text,"
-                "student_answer,error_type,knowledge_point,correct_answer,solution,status,created_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                "student_answer,error_type,knowledge_point,correct_answer,solution,question_image,status,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (user_id, exam_id, subject, it.get("question_no"), it.get("question_text"),
                  it.get("student_answer"), it.get("error_type"),
                  it.get("knowledge_point"), it.get("correct_answer"), it.get("solution"),
-                 status, now))
+                 it.get("question_image"), status, now))
             n += 1
     return n
 

@@ -199,6 +199,8 @@ body.guest #card-upload,body.guest #card-exams{display:none;}
 .detail-body{padding:18px 24px;overflow:auto;flex:1 1 auto;}
 .detail-sec{margin-bottom:18px;}
 .detail-sec:last-child{margin-bottom:0;}
+.detail-qimg{margin-bottom:10px;text-align:center;}
+.detail-qimg img{max-width:100%;max-height:360px;border:1px solid var(--line);border-radius:10px;background:#f9fafb;cursor:zoom-in;}
 .detail-sec h3,.detail-qa h3{font-size:13px;color:var(--muted);font-weight:600;margin:0 0 8px;}
 .detail-pre{margin:0;white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere;
   font-family:inherit;font-size:14px;line-height:1.75;border:1px solid var(--line);
@@ -221,6 +223,19 @@ body.guest #card-upload,body.guest #card-exams{display:none;}
 .suggest-meta .t{color:var(--muted);font-size:12px;}
 .suggest-meta .phone{color:var(--muted);font-size:12px;}
 .suggest-content{font-size:14px;line-height:1.6;white-space:pre-wrap;word-break:break-word;}
+/* 意见建议贴图预览 */
+.suggest-previews{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;}
+.suggest-previews:empty{display:none;}
+.suggest-thumb{position:relative;width:88px;height:88px;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:#f5f6f8;}
+.suggest-thumb img{width:100%;height:100%;object-fit:cover;display:block;}
+.suggest-thumb .rm{position:absolute;top:2px;right:2px;width:20px;height:20px;line-height:18px;text-align:center;background:rgba(0,0,0,.6);color:#fff;border-radius:50%;font-size:13px;cursor:pointer;}
+.suggest-thumb .rm:hover{background:rgba(220,38,38,.9);}
+/* 管理员侧：意见附图 */
+.suggest-imgs{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;}
+.suggest-imgs img{width:64px;height:64px;object-fit:cover;border:1px solid var(--line);border-radius:6px;cursor:zoom-in;background:#f5f6f8;}
+/* 大图查看浮层 */
+.img-viewer{position:fixed;inset:0;background:rgba(0,0,0,.75);z-index:200;display:flex;align-items:center;justify-content:center;cursor:zoom-out;}
+.img-viewer img{max-width:92vw;max-height:92vh;border-radius:6px;box-shadow:0 8px 40px rgba(0,0,0,.5);}
 .detail-qa{display:grid;grid-template-columns:1fr 1fr;gap:12px;}
 .detail-foot{padding:12px 24px;border-top:1px solid var(--line);display:flex;align-items:center;
   gap:12px;flex:none;}
@@ -494,6 +509,7 @@ body.guest #card-upload,body.guest #card-exams{display:none;}
         <h2>提取到的错题（勾选要入库的，逐条核对后入库）</h2>
         <div class="row">
           <label>所属考试</label><select id="mistake-exam"></select>
+          <input id="mistake-exam-new" placeholder="新考试名称，如 2026期末" class="hidden" style="width:180px">
           <label>科目</label><input id="mistake-subject" placeholder="如 数学">
           <label style="margin-left:auto;font-size:13px;color:var(--muted)">勾选要入库的错题，取消勾选则跳过</label>
         </div>
@@ -574,9 +590,11 @@ body.guest #card-upload,body.guest #card-exams{display:none;}
 <!-- 意见和建议：收集用户需求的渠道 -->
 <div class="card" id="suggest-card" style="max-width:960px;margin:0 auto 24px;">
   <h2>💡 意见和建议</h2>
-  <div class="hint" style="margin:0 0 10px;">觉得哪里不好用、想要什么新功能，都可以写在这里告诉我们</div>
-  <textarea id="suggest-input" rows="3" placeholder="写下您的想法…" style="width:100%;border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:14px;font-family:inherit;box-sizing:border-box;resize:vertical;"></textarea>
+  <div class="hint" style="margin:0 0 10px;">觉得哪里不好用、想要什么新功能，都可以写在这里告诉我们（可粘贴或上传截图，最多 3 张）</div>
+  <textarea id="suggest-input" rows="3" placeholder="写下您的想法…（可直接粘贴截图）" style="width:100%;border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:14px;font-family:inherit;box-sizing:border-box;resize:vertical;"></textarea>
+  <div id="suggest-previews" class="suggest-previews"></div>
   <div class="row" style="margin-top:10px">
+    <button class="ghost" id="suggest-pick" type="button">＋ 添加截图</button>
     <button class="primary" id="suggest-save">提交意见</button>
     <span class="auth-msg" id="suggest-msg"></span>
   </div>

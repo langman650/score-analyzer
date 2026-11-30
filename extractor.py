@@ -483,7 +483,9 @@ MISTAKE_PROMPT = """你是试卷错题整理助手。请识别这张试卷照片
    error_type(错因归类，四选一：计算错误 / 概念不清 / 审题失误 / 空白)、
    knowledge_point(该题考察的知识点，用简短名词，如「二次函数」「分数运算」)、
    correct_answer(该题的正确答案，识别不到就根据题目自己求解给出)、
-   solution(解题过程/思路，数学、物理、化学题必须给出分步推导，用简短清晰的步骤)。
+   solution(解题过程/思路，数学、物理、化学题必须给出分步推导，用简短清晰的步骤)、
+   bbox(这道题在照片中的位置，格式 [x1,y1,x2,y2]，是归一化到 0~1000 的整数坐标，
+   x1/y1 是题目区域左上角，x2/y2 是右下角，要完整框住这道题的文字和图)。
 2. 错因归类标准：
    - 计算错误：方法对但算错
    - 概念不清：公式/概念理解错
@@ -495,10 +497,29 @@ MISTAKE_PROMPT = """你是试卷错题整理助手。请识别这张试卷照片
    如果图片里某个字/符号看不清，按最合理的常规理解补全即可，不要反复纠结、不要输出你的推理过程。
 4. 只提取「做错的题」，全对的题不要列。
 5. 用 JSON 数组返回，形如：
-   {"mistakes":[{"question_no":"3","question_text":"...","student_answer":"...","error_type":"计算错误","knowledge_point":"...","correct_answer":"...","solution":"..."}, ...]}
+   {"mistakes":[{"question_no":"3","question_text":"...","student_answer":"...","error_type":"计算错误","knowledge_point":"...","correct_answer":"...","solution":"...","bbox":[120,340,880,520]}, ...]}
 6. 只输出 JSON。
 7. 【重要】输出必须是合法 JSON：字符串内不要换行、不要尾逗号、用英文双引号。
    即使照片里没有错题（全对），也必须输出 {"mistakes":[]}，不要输出空文本或纯文字解释。"""
+
+
+def _parse_bbox(v) -> list[int] | None:
+    """解析模型返回的 bbox 为 [x1,y1,x2,y2]（0~1000 归一化整数）。
+    容错：缺省/非法/顺序颠倒一律返回 None（调用方降级为不抠图，不报错）。"""
+    if isinstance(v, dict):  # 模型偶尔输出 {"x1":..,"y1":..,"x2":..,"y2":..}
+        v = [v.get("x1"), v.get("y1"), v.get("x2"), v.get("y2")]
+    if not isinstance(v, (list, tuple)) or len(v) != 4:
+        return None
+    try:
+        x1, y1, x2, y2 = [int(float(n)) for n in v]
+    except (TypeError, ValueError):
+        return None
+    # 归一化坐标应在 0~1000 内；越界/退化（宽高为 0）视为非法
+    if not (0 <= x1 <= 1000 and 0 <= y1 <= 1000 and 0 <= x2 <= 1000 and 0 <= y2 <= 1000):
+        return None
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return [x1, y1, x2, y2]
 
 
 def extract_mistakes(image_path: str) -> dict:
@@ -521,6 +542,7 @@ def extract_mistakes(image_path: str) -> dict:
     for m in parsed.get("mistakes", []):
         if not isinstance(m, dict):
             continue
+        bbox = _parse_bbox(m.get("bbox"))
         items.append({
             "question_no": str(m.get("question_no", "")).strip(),
             "question_text": str(m.get("question_text", "")).strip(),
@@ -529,6 +551,7 @@ def extract_mistakes(image_path: str) -> dict:
             "knowledge_point": str(m.get("knowledge_point", "")).strip(),
             "correct_answer": str(m.get("correct_answer", "")).strip(),
             "solution": str(m.get("solution", "")).strip(),
+            "bbox": bbox,
         })
     if not items:
         # 模型明确返回 {"mistakes":[]}：要么真的全对，要么画面里没题（只拍了表头/分数条）

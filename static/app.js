@@ -1064,13 +1064,29 @@ if (_checkAll) _checkAll.addEventListener('change', () => {
 async function loadExamOptions() {
   const sel = $('mistake-exam');
   const d = await api('/api/exams');
-  sel.innerHTML = d.exams.map(e => `<option value="${e.id}">${esc(e.name)}</option>`).join('');
+  const opts = d.exams.map(e => `<option value="${e.id}">${esc(e.name)}</option>`).join('');
+  // 末尾固定加「新建考试」选项：没有考试时也能入库错题（选中后显示名称输入框）
+  sel.innerHTML = opts + `<option value="__new__">＋ 新建考试…</option>`;
+  // 无考试时默认停在「新建」，直接让家长输名字
+  if (!d.exams.length) sel.value = '__new__';
+  toggleNewExam();
 }
 
+function toggleNewExam() {
+  const isNew = $('mistake-exam').value === '__new__';
+  $('mistake-exam-new').classList.toggle('hidden', !isNew);
+  if (isNew) $('mistake-exam-new').focus();
+}
+$('mistake-exam').addEventListener('change', toggleNewExam);
+
 $('mistake-save').addEventListener('click', async () => {
-  const exam_id = parseInt($('mistake-exam').value);
+  const isNew = $('mistake-exam').value === '__new__';
+  const exam_name = isNew ? $('mistake-exam-new').value.trim() : '';
+  const exam_id = isNew ? null : parseInt($('mistake-exam').value);
   const subject = $('mistake-subject').value.trim();
-  if (!exam_id || !subject) return alert('请选考试并填科目');
+  if (isNew && !exam_name) return alert('请输入新考试名称');
+  if (!isNew && !exam_id) return alert('请选考试');
+  if (!subject) return alert('请填科目');
   // 只提交勾选的行（保留原始行下标 i，与 data-i 对应）
   const items = [];
   for (let i = 0; i < _mistakeRows.length; i++) {
@@ -1083,14 +1099,19 @@ $('mistake-save').addEventListener('click', async () => {
       knowledge_point: getInput(i, 'knowledge_point'),
       correct_answer: getInput(i, 'correct_answer'),
       solution: getInput(i, 'solution'),
+      question_image: _mistakeRows[i].question_image || '',  // 题目原图（后端按 bbox 裁好的）
     });
   }
   if (!items.length) return alert('请至少勾选一道错题入库');
   try {
-    const d = await postJSON('/api/mistakes/confirm', { exam_id, subject, items });
+    const payload = { subject, items };
+    if (isNew) payload.exam_name = exam_name; else payload.exam_id = exam_id;
+    const d = await postJSON('/api/mistakes/confirm', payload);
     alert('已入库 ' + d.saved + ' 道错题');
     $('mistake-extract-result').classList.add('hidden');
+    $('mistake-exam-new').value = '';
     loadMistakeList();
+    loadExamOptions();  // 刷新考试下拉，新建的考试出现在列表里
   } catch (e) { alert(e.message); }
 });
 $('mistake-cancel').addEventListener('click', () => $('mistake-extract-result').classList.add('hidden'));
@@ -1143,6 +1164,12 @@ function detailBlock(label, value, cls) {
   return `<h3>${label}</h3>${body}`;
 }
 
+// 题目原图：有裁剪图就展示（带 token 鉴权取图），没有则只显示文字题目
+function questionImageBlock(m) {
+  if (!(m.question_image || '')) return '';
+  return `<div class="detail-qimg"><img data-src="/api/upload-thumb?path=${encodeURIComponent(m.question_image)}" alt="题目原图"></div>`;
+}
+
 // 解题过程区块：有原始解题过程直接展示；否则给「AI 补写」入口（标注 AI 生成，请核对）
 function solutionBlock(m) {
   if (m.solution) {
@@ -1180,7 +1207,7 @@ window.openMistakeDetail = function (id) {
   $('detail-tags').innerHTML = tags.join('');
 
   $('detail-body').innerHTML = `
-    <div class="detail-sec">${detailBlock('题目', m.question_text, 'plain')}</div>
+    <div class="detail-sec">${questionImageBlock(m)}${detailBlock('题目', m.question_text, 'plain')}</div>
     <div class="detail-sec">
       <div class="detail-qa">
         <div>${detailBlock('你的答案', m.student_answer, 'wrong')}</div>
@@ -1188,6 +1215,13 @@ window.openMistakeDetail = function (id) {
       </div>
     </div>
     <div class="detail-sec">${solutionBlock(m)}</div>`;
+
+  // 题目原图带 token 拉取（img 标签带不了 Authorization header），点开看大图
+  const qimg = $('detail-body').querySelector('.detail-qimg img');
+  if (qimg) {
+    loadThumbImg(qimg, qimg.dataset.src);
+    qimg.addEventListener('click', () => { if (qimg.src) _openImgViewer(qimg.src); });
+  }
 
   $('mistake-detail').classList.remove('hidden');
   $('detail-body').scrollTop = 0;
@@ -1353,6 +1387,14 @@ $('admin-create-btn').addEventListener('click', async () => {
 });
 
 // ---------------- 管理员查看意见建议 ----------------
+function _openImgViewer(src) {
+  const v = document.createElement('div');
+  v.className = 'img-viewer';
+  v.innerHTML = `<img src="${src}" alt="意见截图">`;
+  v.addEventListener('click', () => v.remove());
+  document.body.appendChild(v);
+}
+
 async function loadAdminSuggests() {
   const box = $('admin-suggest-list');
   try {
@@ -1362,7 +1404,11 @@ async function loadAdminSuggests() {
       box.innerHTML = '<div class="hint">还没有家长提交过意见。</div>';
       return;
     }
-    box.innerHTML = list.map(s => `
+    box.innerHTML = list.map(s => {
+      const imgs = (s.images || []).map(p =>
+        `<img data-src="/api/admin/suggest-image?uid=${encodeURIComponent(s.user_id)}&path=${encodeURIComponent(p)}" alt="截图" loading="lazy">`).join('');
+      const imgHtml = imgs ? `<div class="suggest-imgs">${imgs}</div>` : '';
+      return `
       <div class="suggest-item">
         <div class="suggest-meta">
           <b>${esc(s.nickname || '匿名')}</b>
@@ -1370,7 +1416,14 @@ async function loadAdminSuggests() {
           <span class="t">${esc(s.time || '')}</span>
         </div>
         <div class="suggest-content">${esc(s.content || '')}</div>
-      </div>`).join('');
+        ${imgHtml}
+      </div>`;
+    }).join('');
+    // 带 token 拉缩略图（img 标签带不了 Authorization header），点开看大图
+    box.querySelectorAll('.suggest-imgs img').forEach(img => {
+      loadThumbImg(img, img.dataset.src);
+      img.addEventListener('click', () => _openImgViewer(img.src));
+    });
   } catch (e) {
     box.innerHTML = '<div class="hint">加载失败：' + esc(e.message) + '</div>';
   }
@@ -1378,14 +1431,80 @@ async function loadAdminSuggests() {
 $('admin-suggest-refresh').addEventListener('click', loadAdminSuggests);
 
 // ---------------- 意见建议 ----------------
+let _suggestImgs = [];  // 待提交的贴图（File 对象数组，最多 3 张）
+const SUGGEST_MAX_IMG = 3;
+
+function renderSuggestPreviews() {
+  const box = $('suggest-previews');
+  if (!box) return;
+  box.innerHTML = '';
+  _suggestImgs.forEach((f, i) => {
+    const url = f._previewUrl || (f._previewUrl = URL.createObjectURL(f));
+    const d = document.createElement('div');
+    d.className = 'suggest-thumb';
+    d.innerHTML = `<img src="${url}" alt="截图"><span class="rm" data-i="${i}">×</span>`;
+    d.querySelector('.rm').addEventListener('click', () => {
+      _suggestImgs.splice(i, 1);
+      renderSuggestPreviews();
+    });
+    box.appendChild(d);
+  });
+}
+
+function addSuggestImgs(list) {
+  const arr = Array.from(list || []);
+  const room = SUGGEST_MAX_IMG - _suggestImgs.length;
+  if (arr.length > room) {
+    arr.splice(room);
+    if (room <= 0) {
+      $('suggest-msg').textContent = '最多附 3 张截图';
+      $('suggest-msg').className = 'auth-msg err';
+      return;
+    }
+  }
+  _suggestImgs = _suggestImgs.concat(arr);
+  renderSuggestPreviews();
+}
+
+// 在意见输入框里直接粘贴截图
+$('suggest-input').addEventListener('paste', (e) => {
+  const items = e.clipboardData && e.clipboardData.items;
+  if (!items) return;
+  const imgs = [];
+  for (const it of items) {
+    if (it.type && it.type.startsWith('image/')) {
+      const f = it.getAsFile();
+      if (f) imgs.push(f);
+    }
+  }
+  if (imgs.length) {
+    e.preventDefault();  // 拦截默认粘贴，避免把图片乱码塞进文本框
+    addSuggestImgs(imgs);
+  }
+});
+
+$('suggest-pick').addEventListener('click', () => {
+  const inp = document.createElement('input');
+  inp.type = 'file';
+  inp.accept = 'image/*';
+  inp.multiple = true;
+  inp.addEventListener('change', () => { if (inp.files.length) addSuggestImgs(inp.files); });
+  inp.click();
+});
+
 $('suggest-save').addEventListener('click', async () => {
   const input = $('suggest-input');
   const msg = (t, k) => { const el = $('suggest-msg'); el.textContent = t; el.className = 'auth-msg ' + (k || ''); };
   const content = input.value.trim();
   if (!content) return msg('请先写下您的意见', 'err');
   try {
-    await postJSON('/api/suggest', { content });
+    const fd = new FormData();
+    fd.append('content', content);
+    _suggestImgs.forEach(f => fd.append('images', f, f.name || 'screenshot.png'));
+    await api('/api/suggest', { method: 'POST', body: fd });
     input.value = '';
+    _suggestImgs = [];
+    renderSuggestPreviews();
     msg('谢谢您的意见，我们已认真记录，会持续改进产品', 'ok');
   } catch (e) {
     msg(e.message, 'err');
