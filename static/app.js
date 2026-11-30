@@ -1249,12 +1249,15 @@ async function loadMistakeList() {
   try {
     const d = await api('/api/mistakes?status=confirmed');
     _mistakeList = d.mistakes || [];
+    const tools = $('mistake-list-tools');
+    if (tools) tools.style.display = _mistakeList.length ? '' : 'none';
     if (!_mistakeList.length) { $('mistake-list').innerHTML = '暂无已入库错题'; return; }
     $('mistake-list').innerHTML = `
       <table>
-        <thead><tr><th>科目</th><th>题号</th><th>题目</th><th>错因</th><th>知识点</th><th>操作</th></tr></thead>
-        <tbody>${_mistakeList.map(m => `
+        <thead><tr><th style="width:36px"></th><th>科目</th><th>题号</th><th>题目</th><th>错因</th><th>知识点</th><th>操作</th></tr></thead>
+        <tbody>${_mistakeList.map((m, i) => `
           <tr>
+            <td class="check-cell"><input type="checkbox" data-k="list-check" data-i="${i}" checked></td>
             <td>${esc(m.subject)}</td><td>${esc(m.question_no)}</td>
             <td title="${esc(m.question_text)}">${esc((m.question_text || '').slice(0, 40))}${(m.question_text || '').length > 40 ? '…' : ''}</td>
             <td>${esc(m.error_type)}</td><td>${esc(m.knowledge_point)}</td>
@@ -1273,6 +1276,92 @@ window.delMistake = async function(id) {
     loadMistakeList();
   } catch (e) { alert(e.message); }
 };
+
+// ============ 错题本导出 PDF ============
+// 勾选部分错题 -> 取原题图(带token)转 dataURL -> 填进隐藏 #report-pdf -> window.print() 另存为 PDF
+function _getCheckedMistakes() {
+  const cbs = document.querySelectorAll('#mistake-list input[data-k="list-check"]');
+  const idxs = [];
+  cbs.forEach(cb => { if (cb.checked) idxs.push(parseInt(cb.dataset.i, 10)); });
+  return idxs.map(i => _mistakeList[i]).filter(Boolean);
+}
+
+// 取一张原题图转 dataURL（带 token 鉴权；失败返回空串，不阻断导出）
+async function _thumbToDataURL(path) {
+  if (!path) return '';
+  try {
+    const token = localStorage.getItem(TOKEN_KEY);
+    const resp = await fetch('/api/upload-thumb?path=' + encodeURIComponent(path),
+      token ? { headers: { 'Authorization': 'Bearer ' + token } } : {});
+    if (!resp.ok) return '';
+    const blob = await resp.blob();
+    return await new Promise((resolve) => {
+      const fr = new FileReader();
+      fr.onload = () => resolve(fr.result);
+      fr.onerror = () => resolve('');
+      fr.readAsDataURL(blob);
+    });
+  } catch (_) { return ''; }
+}
+
+async function exportMistakePDF() {
+  const items = _getCheckedMistakes();
+  if (!items.length) return alert('请先勾选要导出的错题');
+  const btn = $('mistake-export');
+  btn.disabled = true;
+  const old = btn.textContent;
+  btn.textContent = '生成中…';
+  try {
+    const nickname = (ME?.nickname || '');
+    const now = new Date();
+    const ts = now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0') + '-' +
+      String(now.getDate()).padStart(2, '0');
+
+    // 逐题取原题图（并行），带图导出
+    const cards = [];
+    for (let i = 0; i < items.length; i++) {
+      const m = items[i];
+      const img = await _thumbToDataURL(m.question_image);
+      const block = (label, val) => val
+        ? `<div class="mq-row"><span class="mq-label">${label}</span><span class="mq-val">${esc(val)}</span></div>`
+        : '';
+      cards.push(`
+        <div class="mq-card">
+          <div class="mq-head"><b>第 ${esc(m.question_no || '—')} 题</b><span class="mq-tag">${esc(m.subject || '')}</span></div>
+          ${img ? `<div class="mq-img"><img src="${img}" alt="原题"></div>` : ''}
+          ${block('错因', m.error_type)}
+          ${block('知识点', m.knowledge_point)}
+          ${block('题目', m.question_text)}
+          ${block('你的答案', m.student_answer)}
+          ${block('正确答案', m.correct_answer)}
+          ${block('解题过程', m.solution || m.ai_solution)}
+        </div>`);
+    }
+
+    const box = $('report-pdf');
+    box.innerHTML = `
+      <div class="rp-head">
+        <h1>${nickname ? esc(nickname) + ' · ' : ''}错题本</h1>
+        <div class="rp-sub">共 ${items.length} 道错题 · 生成于 ${ts}</div>
+      </div>
+      <div class="mq-wrap">${cards.join('')}</div>
+      <div class="rp-foot">本错题本由「小启程 · 成绩分析」自动生成，仅供学习辅导参考。</div>
+    `;
+    window.print();
+  } catch (e) {
+    alert('导出失败：' + (e.message || e));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+}
+
+$('mistake-export').addEventListener('click', exportMistakePDF);
+$('mistake-list-check-all').addEventListener('change', (e) => {
+  document.querySelectorAll('#mistake-list input[data-k="list-check"]').forEach(cb => {
+    cb.checked = e.target.checked;
+  });
+});
 
 // 错题详情：把入库时的题目、你的答案、正确答案、解题过程整块摊开，给学生复习用
 function detailBlock(label, value, cls) {

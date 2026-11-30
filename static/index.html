@@ -293,6 +293,16 @@ body.guest #card-upload,body.guest #card-exams{display:none;}
 #report-pdf .rp-foot{margin-top:24px;padding-top:12px;border-top:1px solid #e5e7eb;
   font-size:11px;color:#9ca3af;text-align:center;}
 #report-pdf .rp-empty{color:#6b7280;font-size:13px;padding:10px 0;}
+#report-pdf .mq-wrap{display:flex;flex-direction:column;gap:14px;}
+#report-pdf .mq-card{border:1px solid #e5e7eb;border-radius:10px;padding:14px 16px;page-break-inside:avoid;}
+#report-pdf .mq-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;}
+#report-pdf .mq-head b{font-size:15px;color:#1f2937;}
+#report-pdf .mq-tag{font-size:12px;color:#2563eb;background:#eff6ff;padding:2px 8px;border-radius:6px;}
+#report-pdf .mq-img{margin:0 0 10px;border:1px solid #e5e7eb;border-radius:8px;overflow:hidden;text-align:center;}
+#report-pdf .mq-img img{max-width:100%;max-height:420px;display:block;margin:0 auto;}
+#report-pdf .mq-row{display:flex;gap:10px;padding:4px 0;font-size:13px;line-height:1.6;}
+#report-pdf .mq-row .mq-label{flex:0 0 72px;color:#6b7280;font-weight:500;}
+#report-pdf .mq-row .mq-val{flex:1;color:#1f2937;white-space:pre-wrap;word-break:break-word;}
 </style>
 </head>
 <body class="guest">
@@ -545,6 +555,11 @@ body.guest #card-upload,body.guest #card-exams{display:none;}
     </div>
     <div class="card">
       <h2>已入库错题</h2>
+      <div class="row" id="mistake-list-tools" style="margin:8px 0 12px">
+        <label class="check-label"><input type="checkbox" id="mistake-list-check-all" checked> 全选</label>
+        <button class="primary" id="mistake-export" type="button">导出 PDF</button>
+        <span class="hint" style="margin:0">勾选要导出的错题，导出为含原题图+解题过程的错题本 PDF</span>
+      </div>
       <div id="mistake-list" class="hint">暂无</div>
     </div>
   </section>
@@ -606,6 +621,6 @@ body.guest #card-upload,body.guest #card-exams{display:none;}
 <!-- 报告导出（PDF）：屏幕隐藏，打印时填充内容 -->
 <div id="report-pdf"></div>
 
-<script src="/static/app.js?v=20261130q"></script>
+<script src="/static/app.js?v=20261130r"></script>
 </body>
 </html>
