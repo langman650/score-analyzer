@@ -951,6 +951,9 @@ async function exportReport() {
     ${weakHtml}
     <div class="rp-foot">本报告由「小启程 · 成绩分析」自动生成，仅供家校沟通参考。</div>
   `;
+  // 预解码图表图（dataURL）+ 等一次渲染布局后再打印，避免预览空白/先 0KB
+  await _preloadImage(chartImg);
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
   window.print();
 }
 
@@ -1311,6 +1314,21 @@ async function _thumbToDataURL(path, size) {
   } catch (_) { return ''; }
 }
 
+// 把 dataURL 强制解码成「已就绪」的位图，等浏览器真正完成解码再继续。
+// 关键：图片一旦以 dataURL 塞进 display:none 的容器，浏览器不会主动解码它，
+// window.print() 时才现场解 base64 + 排版，导致打印预览十几秒空白、落盘 PDF 先 0KB。
+// 这里用 Image.decode() 提前把每张图解好，print 时直接复用已解码的像素，秒出。
+async function _preloadImage(dataURL) {
+  if (!dataURL) return;
+  return new Promise((resolve) => {
+    const img = new Image();
+    const done = () => resolve();
+    img.onload = () => { if (img.decode) { img.decode().then(done).catch(done); } else done(); };
+    img.onerror = done;
+    img.src = dataURL;
+  });
+}
+
 async function exportMistakePDF() {
   const items = _getCheckedMistakes();
   if (!items.length) return alert('请先勾选要导出的错题');
@@ -1356,6 +1374,11 @@ async function exportMistakePDF() {
       <div class="mq-wrap">${cards.join('')}</div>
       <div class="rp-foot">本错题本由「小启程 · 成绩分析」自动生成，仅供学习辅导参考。</div>
     `;
+
+    // 先把所有原题图提前解码完成，再让浏览器完成一次渲染布局，最后才触发打印。
+    // 否则 window.print() 会在图片还没解码时就弹预览，出现「先 0KB、十几秒后才出内容」。
+    await Promise.all(imgs.map(_preloadImage));
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     window.print();
   } catch (e) {
     alert('导出失败：' + (e.message || e));

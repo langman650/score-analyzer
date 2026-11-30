@@ -23,6 +23,7 @@ uploads/
 *.log
 /tmp/
 *.bak-*
+_tmp_*
 
 # ---- Python ----
 __pycache__/
