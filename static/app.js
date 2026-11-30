@@ -1287,13 +1287,16 @@ function _getCheckedMistakes() {
 }
 
 // 取一张原题图转 dataURL（带 token 鉴权；失败/超时返回空串，不阻断导出）
-async function _thumbToDataURL(path) {
+// size: 让后端压缩到长边 ≤ size 再返回，导出 PDF 用（原题图可达 700KB+，压缩后体积大降）
+async function _thumbToDataURL(path, size) {
   if (!path) return '';
   try {
     const token = localStorage.getItem(TOKEN_KEY);
+    let url = '/api/upload-thumb?path=' + encodeURIComponent(path);
+    if (size) url += '&size=' + size;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 10000);  // 单张最多等 10 秒，超时放弃该图
-    const resp = await fetch('/api/upload-thumb?path=' + encodeURIComponent(path),
+    const resp = await fetch(url,
       Object.assign({ signal: ctrl.signal },
         token ? { headers: { 'Authorization': 'Bearer ' + token } } : {}));
     clearTimeout(timer);
@@ -1321,8 +1324,9 @@ async function exportMistakePDF() {
     const ts = now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0') + '-' +
       String(now.getDate()).padStart(2, '0');
 
-    // 并行取所有原题图（不再逐题串行），每张独立超时，快的先好、慢的放弃
-    const imgs = await Promise.all(items.map(m => _thumbToDataURL(m.question_image)));
+    // 并行取所有原题图（不再逐题串行），每张独立超时，快的先好、慢的放弃。
+    // 导出压缩到长边 1000，原题图（可达 700KB+）体积大降、打印也更快。
+    const imgs = await Promise.all(items.map(m => _thumbToDataURL(m.question_image, 1000)));
 
     // 组装每道题的卡片
     const cards = items.map((m, i) => {

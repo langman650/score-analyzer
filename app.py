@@ -38,7 +38,7 @@ import auth
 import db
 import config
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -953,9 +953,11 @@ def delete_mistakes(payload: dict, request: Request):
 
 
 @app.get("/api/upload-thumb")
-def upload_thumb(request: Request, path: str):
+def upload_thumb(request: Request, path: str, size: int | None = None):
     """按当前登录用户返回一张缩略图（确认页阶段图片还没挂到考试上，靠相对路径取）。
-    只允许 thumb/ 前缀，防路径穿越；图片不存在返回 404。"""
+    只允许 thumb/ 前缀，防路径穿越；图片不存在返回 404。
+    可选 size 参数：把图片压缩到「长边 ≤ size」再返回（导出 PDF 用，减小体积提速），
+    不落盘、不影响原图；不传 size 则原样返回。"""
     user = _bearer(request)
     if not path or not path.startswith("thumb/"):
         _err(404, "图片路径非法")
@@ -963,7 +965,25 @@ def upload_thumb(request: Request, path: str):
     base = (config.UPLOAD_DIR / str(user["id"])).resolve()
     if not str(p).startswith(str(base)) or not p.is_file():
         _err(404, "图片不存在")
-    return FileResponse(p, media_type="image/jpeg")
+    if not size or size <= 0:
+        return FileResponse(p, media_type="image/jpeg")
+    # 导出压缩：长边压到 size 以内，JPEG 质量 75，显著减小体积（原题图可达 700KB+）
+    try:
+        from PIL import Image, ImageOps
+        import io
+        with Image.open(p) as im:
+            im = ImageOps.exif_transpose(im)
+            w, h = im.size
+            if max(w, h) > size:
+                scale = size / max(w, h)
+                im = im.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
+            im = im.convert("RGB")
+            buf = io.BytesIO()
+            im.save(buf, "JPEG", quality=75, optimize=True)
+        return Response(content=buf.getvalue(), media_type="image/jpeg")
+    except Exception:
+        # Pillow 缺失或处理失败：降级为原样返回，不阻断导出
+        return FileResponse(p, media_type="image/jpeg")
 
 
 @app.get("/api/exams/{exam_id}/image")
