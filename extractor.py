@@ -30,14 +30,42 @@ _MIME = {
 }
 
 
+# 发给视觉模型前的图片压缩参数。手机原照常见 3060×4080 / 4MB+，整张传给模型
+# 既慢又贵（vision token 按像素算），还容易撞 120s 超时。压到长边 1600 后：
+#   - 像素从 1200 万降到约 200 万，模型处理快 5~6 倍；
+#   - bbox 是 0~1000 归一化坐标，缩放不影响；裁剪原题图仍用未压缩的原图路径。
+# 注意：这一步只压缩「发给模型的副本」，磁盘上的原图不动，抠图用原图保证清晰。
+VISION_MAX_SIDE = 1600
+VISION_JPEG_QUALITY = 85
+
+
 def _encode_image(path: str) -> tuple[str, str]:
-    """读图片文件，返回 (纯 base64, mime)。
+    """读图片文件，返回 (纯 base64, mime)。大图先压到长边 VISION_MAX_SIDE 再编码，
+    显著加快视觉模型响应、降低超时概率。Pillow 缺失/压缩失败时降级用原图。
     Ollama 要纯 base64；云端 OpenAI 兼容接口要 data URL，由调用方拼。"""
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(f"图片不存在：{p}")
     mime = _MIME.get(p.suffix.lower().lstrip("."), "image/jpeg")
-    return base64.b64encode(p.read_bytes()).decode("ascii"), mime
+    raw = p.read_bytes()
+    try:
+        from io import BytesIO
+        from PIL import Image, ImageOps
+        with Image.open(BytesIO(raw)) as im:
+            im = ImageOps.exif_transpose(im)  # 纠正手机拍照的旋转
+            w, h = im.size
+            if max(w, h) > VISION_MAX_SIDE:
+                scale = VISION_MAX_SIDE / max(w, h)
+                im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
+            if im.mode != "RGB":
+                im = im.convert("RGB")
+            buf = BytesIO()
+            im.save(buf, "JPEG", quality=VISION_JPEG_QUALITY, optimize=True)
+            raw = buf.getvalue()
+            mime = "image/jpeg"
+    except Exception as exc:  # noqa: BLE001 — Pillow 缺失/图损坏时降级用原图，不阻断识别
+        print(f"[图片压缩] 降级用原图 {p.name}: {exc}", flush=True)
+    return base64.b64encode(raw).decode("ascii"), mime
 
 
 def _image_size(path: str) -> tuple[int, int] | None:
