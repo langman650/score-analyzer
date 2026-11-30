@@ -475,18 +475,21 @@ async function uploadFile(path, fileOrFiles, timeoutMs) {
 }
 
 // 识别请求统一封装：动态进度计时 + 超时保护。返回识别结果对象（失败抛错由调用方处理）。
-// 视觉 API 慢，单张约 10~20 秒；多张并行。这里超时取 150s，覆盖后端单张 120s 上限，
-// 避免「无限转圈」或「卡住」却无任何提示。
+// 视觉 API 慢，一张复杂试卷（10 题带解题过程）实测约 120 秒；多张并行。
+// 这里超时取 210s，覆盖后端单张 180s 上限，避免请求还没回来前端就先放弃。
 async function runVision(drop, files, path) {
   const total = files.length;
   const t0 = Date.now();
   let timer = setInterval(() => {
     const sec = Math.round((Date.now() - t0) / 1000);
-    const hint = sec >= 25 ? '（图片较多/服务繁忙时会更慢，请耐心等待）' : '';
+    // 分段提示：让用户知道慢是正常的，别以为卡死了
+    let hint = '';
+    if (sec >= 60) hint = '（试卷题目多时需要 1~2 分钟，正在逐题识别，请勿关闭页面）';
+    else if (sec >= 25) hint = '（图片较多/服务繁忙时会更慢，请耐心等待）';
     showDropStatus(drop, `正在识别 ${total} 张照片，已等待 ${sec} 秒…${hint}`, 'loading');
   }, 1000);
   try {
-    return await uploadFile(path, files, 150000);
+    return await uploadFile(path, files, 210000);
   } finally {
     clearInterval(timer);
   }

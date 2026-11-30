@@ -176,13 +176,13 @@ def _call_vision_with_retry(prompt: str, img: str, mime: str, retries: int = 1):
                   "不要任何解释、不要代码块标记、不要引号外的文字。"
                   "如果内容太长，宁可先列前几道题、保证 JSON 完整闭合，也不要写一半被截断。")
     try:
-        raw = _call_vision(fix_prompt, img, mime, max_tokens=8192)
+        raw = _call_vision(fix_prompt, img, mime, max_tokens=12000)
     except Exception:
         return None, raw
     return _parse_json_fence(raw), raw
 
 
-def _call_api(prompt: str, image_b64: str, mime: str, max_tokens: int = 6144) -> str:
+def _call_api(prompt: str, image_b64: str, mime: str, max_tokens: int = 12000) -> str:
     """通用 OpenAI 兼容 /chat/completions 视觉请求。覆盖阿里云百炼、腾讯云混元、
     以及绝大多数第三方 OpenAI 兼容端点。用 stdlib urllib，不引额外依赖。"""
     ok, msg = config.vision_ready()
@@ -221,7 +221,7 @@ def _call_api(prompt: str, image_b64: str, mime: str, max_tokens: int = 6144) ->
         raise RuntimeError(f"视觉 API 响应格式异常：{str(data)[:300]}") from e
 
 
-def _call_ollama(prompt: str, image_b64: str, max_tokens: int = 6144) -> str:
+def _call_ollama(prompt: str, image_b64: str, max_tokens: int = 12000) -> str:
     """本机 Ollama /api/generate（images 要纯 base64，不带 data URL 前缀）。"""
     payload = {
         "model": config.OLLAMA_VISION_MODEL,
@@ -240,11 +240,12 @@ def _call_ollama(prompt: str, image_b64: str, max_tokens: int = 6144) -> str:
     return data.get("response", "")
 
 
-def _call_vision(prompt: str, image_b64: str, mime: str, max_tokens: int = 6144) -> str:
+def _call_vision(prompt: str, image_b64: str, mime: str, max_tokens: int = 12000) -> str:
     """按配置的后端调用视觉模型，返回模型输出文本。失败抛异常，由上层兜底。
 
-    max_tokens 默认 6144：错题长文本（题干 + 手写作答 + 分步解题过程）容易超 4096，
-    放宽上限减少真截断；重试路径再抬到 8192。max_tokens 只是上限，不实际消耗就不多花钱。
+    max_tokens 默认 12000：一张试卷可识别出 10 道题，每题带题目原文+作答+解题过程，
+    实测输出近 8000 字（6144 会被 finish=length 截断导致解析失败）。
+    max_tokens 只是上限，不实际消耗就不多花钱。
     即便真截断，_parse_json_fence 的 _repair_json 也会补全括号，救回前面完整的题目。
     """
     if config.VISION_BACKEND == "api":
@@ -571,7 +572,7 @@ MISTAKE_PROMPT = """你是试卷错题整理助手。请识别这张试卷照片
    error_type(错因归类，四选一：计算错误 / 概念不清 / 审题失误 / 空白)、
    knowledge_point(该题考察的知识点，用简短名词，如「二次函数」「分数运算」)、
    correct_answer(该题的正确答案，识别不到就根据题目自己求解给出)、
-   solution(解题过程/思路，数学、物理、化学题必须给出分步推导，用简短清晰的步骤)、
+   solution(解题过程，只写关键步骤：每步一行、一行内用分号隔开，最多4步，不要解释性文字)、
    bbox(这道题在照片中的位置，格式 [x1,y1,x2,y2]，是归一化到 0~1000 的整数坐标，
    x1/y1 是题目区域左上角，x2/y2 是右下角，要完整框住这道题的文字和图)。
 2. 错因归类标准：
@@ -579,10 +580,11 @@ MISTAKE_PROMPT = """你是试卷错题整理助手。请识别这张试卷照片
    - 概念不清：公式/概念理解错
    - 审题失误：看错条件、漏条件
    - 空白：完全没写
-3. correct_answer 和 solution 是给家长辅导用的，数学/物理/化学题务必认真给出正确答案和完整解题过程；
-   文科题 solution 可简要说明要点。
-   correct_answer 只写最终答案（不要解释、不要推测）；solution 写清晰的分步过程（每步一句话）。
-   如果图片里某个字/符号看不清，按最合理的常规理解补全即可，不要反复纠结、不要输出你的推理过程。
+3. correct_answer 和 solution 是给家长辅导用的。correct_answer 只写最终答案（不要解释）；
+   solution **务必极度精简**：只写关键公式和结果，最多4步，每步一句话、不要解释为什么，
+   用①②③编号并用分号隔开，绝对不要换行。文科题一句话点明要点即可。
+   输出越长模型越慢越容易超时——宁可步骤略省，也要保证整张试卷的 JSON 完整返回。
+   如果图片里某个字/符号看不清，按最合理的常规理解补全即可，不要输出你的推理过程。
 4. 只提取「做错的题」，全对的题不要列。
 5. 用 JSON 数组返回，形如：
    {"mistakes":[{"question_no":"3","question_text":"...","student_answer":"...","error_type":"计算错误","knowledge_point":"...","correct_answer":"...","solution":"...","bbox":[120,340,880,520]}, ...]}

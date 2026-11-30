@@ -80,7 +80,7 @@ VISION_BACKEND = os.environ.get("SCORE_VISION_BACKEND", "ollama").strip().lower(
 VISION_API_BASE = os.environ.get("VISION_API_BASE", "").rstrip("/")
 VISION_API_KEY = os.environ.get("VISION_API_KEY", "")
 VISION_API_MODEL = os.environ.get("VISION_API_MODEL", "qwen-vl-max")
-VISION_TIMEOUT = int(os.environ.get("SCORE_VISION_TIMEOUT", "120"))
+VISION_TIMEOUT = int(os.environ.get("SCORE_VISION_TIMEOUT", "180"))
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
 OLLAMA_VISION_MODEL = os.environ.get("OLLAMA_VISION_MODEL", "qwen2.5-vl-7b")
