@@ -20,10 +20,11 @@
 
 - **功能一：考试成绩曲线** — 拍成绩表照片 → 多模态提取（考试名/科目/分数/满分/名次/排名口径）→ 双轴曲线（绝对分 + 得分率），两条红色警戒线：得分率 < 50%、名次跌出前 N 名（N 可配）。
 - **功能二：错题整理 V1** — 拍试卷 → 提取错题（题号/题目/学生答案）→ 错因归类（计算错误/概念不清/审题失误/空白）→ 按知识点统计薄弱点。提取结果可在「已入库错题」里复核、点「详情」看题目/你的答案/正确答案/解题过程（复习用）、删除。
+- **功能二·导出错题本 PDF** — 在「已入库错题」勾选部分/全部错题 → 点「导出错题本」→ 浏览器打印预览另存为 PDF。PDF 含每道题的原题截图、错因、知识点、题目/你的答案/正确答案/解题过程。导出时原题图走 `size=1000` 压缩接口（长边压到 1000、质量 75），并在 `window.print()` 前预解码全部图片 + 等渲染布局完成，避免"打印预览空白、落盘 PDF 先 0KB 再涨"。
 - **功能三：用户管理** — 手机号 = 唯一账号，注册 / 登录 / 改密码 / 重置密码 / 改昵称，全部业务数据按用户隔离。
 - **管理员查看意见建议** — 家长在页面底部「意见和建议」提交的内容，管理员登录后在「用户管理」tab 的「家长意见建议」卡片查看（最新在前），`GET /api/admin/suggests`（仅管理员）。否则意见只是单向留言。
 - **功能二 V2：AI 补写解题过程** — 详情页里，凡「解题过程」为空的错题，可点「AI 生成解题过程」：用题目原文调文本模型补写「正确答案 + 分步解题过程」，结果显著标注「AI 生成，请核对」，单独存 `ai_solution` 字段，**不覆盖**人工确认过的 `solution`。可随时「重新生成」。文本模型走同一套视觉后端：云端用 `SCORE_TEXT_MODEL_API`（默认 `qwen-plus`），本地 Ollama 复用视觉模型。
-- **图片存储（压缩 + 缩略图留存）** — 上传的照片识别后**不保留原图**，用 Pillow 压成缩略图（长边 ≤1080、质量 82、统一 JPEG，单张约 50~400KB）存 `uploads/<uid>/thumb/`，挂到 `exams.image` 字段；识别成功的原图即时删除，失败的原图也删（原因已写日志）。「我的考试」列表和确认页展示缩略图，走鉴权接口 `GET /api/exams/{id}/image` 与 `/api/upload-thumb`（防越权看图、防路径穿越）。启动时兜底清理超过 24h 的 `tmp/` 孤儿图。错题图不保留、只留文字结果。
+- **图片存储（压缩 + 缩略图留存）** — 上传的照片识别后**不保留原图**，用 Pillow 压成缩略图（长边 ≤1080、质量 82、统一 JPEG，单张约 50~400KB）存 `uploads/<uid>/thumb/`，挂到 `exams.image` 字段；识别成功的原图即时删除，失败的原图也删（原因已写日志）。「我的考试」列表和确认页展示缩略图，走鉴权接口 `GET /api/exams/{id}/image` 与 `/api/upload-thumb`（防越权看图、防路径穿越）。启动时兜底清理超过 24h 的 `tmp/` 孤儿图。错题按 bbox 抠出题目区域存 `thumb/`（挂 `mistakes.question_image`），供详情页和错题本 PDF 展示。
 
 ## 用户管理规则（11/25 定稿）
 
@@ -220,6 +221,7 @@ python verify_users.py          # 本地 59 项（临时库 + 真实 HTTP）
 - **安全加固**：[#3 绑域名上 HTTPS](https://github.com/langman650/score-analyzer/issues/3)（当前 HTTP 明文，密码/验证码未加密传输）
 - **产品功能（P1）**：[#5 多孩管理](https://github.com/langman650/score-analyzer/issues/5) · [#6 班级均分对比线](https://github.com/langman650/score-analyzer/issues/6) · [#8 知识点标签批量复核](https://github.com/langman650/score-analyzer/issues/8) · [#7 错题重练](https://github.com/langman650/score-analyzer/issues/7)
 - **信任兑现**：[#4 数据导出备份](https://github.com/langman650/score-analyzer/issues/4)（「数据永远在家长手里」要靠可导出兑现）
+- **体验优化**：[#9 导出错题本 PDF 体积偏大](https://github.com/langman650/score-analyzer/issues/9)（61 道题约 5.4MB，可再压到约 2.5MB）
 - **已知缺陷**：[#1 reset 字段名误导（F7）](https://github.com/langman650/score-analyzer/issues/1) · [#2 名次为空不判警戒线](https://github.com/langman650/score-analyzer/issues/2)
 
 ## 目录
