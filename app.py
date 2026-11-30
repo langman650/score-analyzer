@@ -506,7 +506,9 @@ def _vision_gate() -> None:
 
 
 @app.post("/api/extract/scores")
-async def extract_scores(request: Request, files: list[UploadFile] = File(...)):
+def extract_scores(request: Request, files: list[UploadFile] = File(...)):
+    # 同步路由：FastAPI 自动丢线程池执行。识别涉及阻塞的视觉 API 调用（单张可达 20s），
+    # 若写成 async def 会占住事件循环，导致登录等所有并发请求一起卡死（踩过坑，务必保持 def）。
     user = _bearer(request)
     _vision_gate()
     if len(files) > 5:
@@ -515,7 +517,7 @@ async def extract_scores(request: Request, files: list[UploadFile] = File(...)):
 
 
 @app.post("/api/extract/mistakes")
-async def extract_mistakes(request: Request, files: list[UploadFile] = File(...)):
+def extract_mistakes(request: Request, files: list[UploadFile] = File(...)):
     user = _bearer(request)
     _vision_gate()
     if len(files) > 5:
