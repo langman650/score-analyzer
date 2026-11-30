@@ -282,6 +282,72 @@ SOLVE_PROMPT_TMPL = """你是一位耐心的辅导老师。下面是学生的一
 - 语言用简体中文，数学符号用常规写法即可。"""
 
 
+def _judge_wrong(question: str, student_answer: str = "",
+                 knowledge_point: str = "") -> dict | None:
+    """用纯文本模型判断一道题学生是否做错（判对错拆分，见 extract_mistakes 两步方案）。
+
+    返回 {"is_wrong":bool, "error_type","correct_answer","solution"}；调用失败或解析失败
+    返回 None（调用方降级为「不纳入错题」，避免误报）。
+    """
+    prompt = JUDGE_PROMPT_TMPL.format(
+        question=(question or "").strip() or "（无题目原文）",
+        student_answer=(student_answer or "").strip() or "（空白）",
+        knowledge_point=(knowledge_point or "").strip() or "未标注",
+    )
+    if config.VISION_BACKEND == "api":
+        payload = {
+            "model": config.TEXT_MODEL_API,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0,
+            "max_tokens": 1024,
+        }
+        req = urllib.request.Request(
+            f"{config.VISION_API_BASE}/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json",
+                     "Authorization": f"Bearer {config.VISION_API_KEY}"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=config.VISION_TIMEOUT) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            raw = data["choices"][0]["message"]["content"] or ""
+        except Exception:
+            return None
+    elif config.VISION_BACKEND == "ollama":
+        payload = {
+            "model": config.OLLAMA_TEXT_MODEL,
+            "prompt": prompt,
+            "stream": False,
+            "options": {"temperature": 0, "num_predict": 1024},
+        }
+        req = urllib.request.Request(
+            f"{config.OLLAMA_URL}/api/generate",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=config.VISION_TIMEOUT) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            raw = data.get("response", "")
+        except Exception:
+            return None
+    else:
+        return None
+
+    parsed = _parse_json_fence(raw)
+    if not isinstance(parsed, dict):
+        return None
+    is_wrong = parsed.get("is_wrong")
+    if not isinstance(is_wrong, bool):
+        return None
+    return {
+        "is_wrong": is_wrong,
+        "error_type": str(parsed.get("error_type", "")).strip(),
+        "correct_answer": str(parsed.get("correct_answer", "")).strip(),
+        "solution": str(parsed.get("solution", "")).strip(),
+    }
+
+
 def solve_mistake(question: str, student_answer: str = "",
                   knowledge_point: str = "") -> str:
     """用文本模型给一道错题补写正确答案 + 解题过程（V2）。
@@ -563,34 +629,53 @@ def extract_scores(image_path: str) -> dict:
 
 # ---------------------------------------------------------------- 错题提取
 
-MISTAKE_PROMPT = """你是试卷错题整理助手。请识别这张试卷照片，提取其中的错题条目。
+MISTAKE_PROMPT = """你是试卷识别助手。请把这张试卷照片里的【每一道题】都完整提取出来，
+不要判断对错、不要筛选——对的题和错的题都要列出来。
 只输出 JSON，不要任何解释。
 
 要求：
-1. 对每道错题提取：question_no(题号，字符串)、question_text(题目原文，尽量完整)、
-   student_answer(学生写的答案，识别不到填空字符串)、
-   error_type(错因归类，四选一：计算错误 / 概念不清 / 审题失误 / 空白)、
+1. 对每一道题提取：
+   question_no(题号，字符串)、
+   question_text(题目原文，尽量完整)、
+   student_answer(学生在这道题上写的答案/作答内容，识别不到就填空字符串)、
    knowledge_point(该题考察的知识点，用简短名词，如「二次函数」「分数运算」)、
-   correct_answer(该题的正确答案，识别不到就根据题目自己求解给出)、
-   solution(解题过程，只写关键步骤：每步一行、一行内用分号隔开，最多4步，不要解释性文字)、
-   bbox(这道题在照片中的位置，格式 [x1,y1,x2,y2]，是归一化到 0~1000 的整数坐标，
+   bbox(这道题在照片中的位置，格式 [x1,y1,x2,y2]，归一化到 0~1000 的整数坐标，
    x1/y1 是题目区域左上角，x2/y2 是右下角，要完整框住这道题的文字和图)。
-2. 错因归类标准：
-   - 计算错误：方法对但算错
-   - 概念不清：公式/概念理解错
-   - 审题失误：看错条件、漏条件
-   - 空白：完全没写
-3. correct_answer 和 solution 是给家长辅导用的。correct_answer 只写最终答案（不要解释）；
-   solution **务必极度精简**：只写关键公式和结果，最多4步，每步一句话、不要解释为什么，
-   用①②③编号并用分号隔开，绝对不要换行。文科题一句话点明要点即可。
-   输出越长模型越慢越容易超时——宁可步骤略省，也要保证整张试卷的 JSON 完整返回。
-   如果图片里某个字/符号看不清，按最合理的常规理解补全即可，不要输出你的推理过程。
-4. 只提取「做错的题」，全对的题不要列。
-5. 用 JSON 数组返回，形如：
-   {"mistakes":[{"question_no":"3","question_text":"...","student_answer":"...","error_type":"计算错误","knowledge_point":"...","correct_answer":"...","solution":"...","bbox":[120,340,880,520]}, ...]}
-6. 只输出 JSON。
-7. 【重要】输出必须是合法 JSON：字符串内不要换行、不要尾逗号、用英文双引号。
-   即使照片里没有错题（全对），也必须输出 {"mistakes":[]}，不要输出空文本或纯文字解释。"""
+2. 只做「识别和转录」，绝对不要判断对错、不要写 correct_answer、不要写 solution、
+   不要写 error_type。判对错由后续单独步骤完成。
+3. 如果照片里某道题的题干或作答看不清，也要把能看到的题号列出来，题干/作答填"（看不清）"，
+   不要因为看不清就整题跳过。
+4. 用 JSON 数组返回，形如：
+   {"questions":[{"question_no":"3","question_text":"...","student_answer":"...","knowledge_point":"...","bbox":[120,340,880,520]}, ...]}
+5. 只输出 JSON。
+6. 【重要】输出必须是合法 JSON：字符串内不要换行、不要尾逗号、用英文双引号。
+   如果照片里确实连一道题都看不到（比如只拍了分数条/表头），才输出 {"questions":[]}，
+   不要输出空文本或纯文字解释。"""
+
+
+JUDGE_PROMPT_TMPL = """你是一位严谨的批卷老师。下面是一道题，请判断学生是否做错了。
+只输出一个 JSON 对象，不要任何解释。
+
+【题目】
+{question}
+
+【学生写的答案/作答】
+{student_answer}
+
+【考察知识点】
+{knowledge_point}
+
+请严格输出如下 JSON（只输出 JSON，不要任何额外文字）：
+{{"is_wrong": true 或 false, "error_type": "计算错误 / 概念不清 / 审题失误 / 空白 四选一", "correct_answer": "正确答案", "solution": "关键步骤（最多4步，分号隔开，不换行）"}}
+
+判断规则：
+1. is_wrong 表示「学生是否做错了」。学生答案正确则 false，错误则 true。
+   如果题目信息不足、或学生答案无法确定对错，宁可判 false（不误报），
+   把原因写进 solution 开头。
+2. 空白（学生完全没写）算做错，is_wrong=true，error_type=空白。
+3. error_type 仅在 is_wrong=true 时需要准确，is_wrong=false 时给空字符串即可。
+4. correct_answer 和 solution 仅在 is_wrong=true 时需要，is_wrong=false 时给空字符串。
+5. solution 务必精简：只写关键公式和结论，最多4步，用①②③编号、分号隔开，绝对不要换行。"""
 
 
 def _parse_bbox(v) -> list[int] | None:
@@ -613,7 +698,12 @@ def _parse_bbox(v) -> list[int] | None:
 
 
 def extract_mistakes(image_path: str) -> dict:
-    """提取错题。返回 {"ok":True,"mistakes":[...],"raw"} 或 {"ok":False,"error"}。"""
+    """提取错题。两步流程：
+    1) 视觉模型无差别提取所有题目（题干+作答+bbox，不判对错、不写解题过程）；
+    2) 对每道题用纯文本模型判对错，只保留判为「做错」的题。
+
+    返回 {"ok":True,"mistakes":[...],"raw"} 或 {"ok":False,"error"}。
+    """
     size = _image_size(image_path)
     hint = _shape_hint(size, "试卷")
     if hint:
@@ -624,31 +714,47 @@ def extract_mistakes(image_path: str) -> dict:
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "error": f"视觉模型调用失败：{e}"}
     if isinstance(parsed, list):
-        parsed = {"mistakes": parsed}          # 模型可能直接输出数组，包成对象
-    if not parsed or "mistakes" not in parsed:
+        parsed = {"questions": parsed}          # 模型可能直接输出数组，包成对象
+    if not parsed or "questions" not in parsed:
         return {"ok": False, "raw": raw,
-                "error": "模型输出无法解析为错题 JSON（可能照片太糊或不是试卷）"}
-    items = []
-    for m in parsed.get("mistakes", []):
-        if not isinstance(m, dict):
-            continue
-        bbox = _parse_bbox(m.get("bbox"))
-        items.append({
-            "question_no": str(m.get("question_no", "")).strip(),
-            "question_text": str(m.get("question_text", "")).strip(),
-            "student_answer": str(m.get("student_answer", "")).strip(),
-            "error_type": str(m.get("error_type", "")).strip(),
-            "knowledge_point": str(m.get("knowledge_point", "")).strip(),
-            "correct_answer": str(m.get("correct_answer", "")).strip(),
-            "solution": str(m.get("solution", "")).strip(),
-            "bbox": bbox,
-        })
-    if not items:
-        # 模型明确返回 {"mistakes":[]}：要么真的全对，要么画面里没题（只拍了表头/分数条）
+                "error": "模型输出无法解析为题目 JSON（可能照片太糊或不是试卷）"}
+    questions = parsed.get("questions", [])
+    if not questions:
         where = f"{size[0]}×{size[1]} 的图" if size else "这张图"
         return {"ok": False, "raw": raw,
-                "error": f"{where}里没有识别到错题：可能题目全对、照片太糊，"
-                         "或只拍到了分数/表头没拍到题目。请重拍整页试卷（含题目和你的作答）再试。"}
+                "error": f"{where}里没有识别到题目：可能只拍到了分数/表头没拍到题目，"
+                         "或照片太糊。请重拍整页试卷（含题目和你的作答）再试。"}
+
+    # 第二步：对每道题用纯文本模型判对错，只保留做错的
+    items = []
+    judged_wrong = 0
+    for q in questions:
+        if not isinstance(q, dict):
+            continue
+        question_text = str(q.get("question_text", "")).strip()
+        student_answer = str(q.get("student_answer", "")).strip()
+        knowledge_point = str(q.get("knowledge_point", "")).strip()
+        judge = _judge_wrong(question_text, student_answer, knowledge_point)
+        if judge is None:
+            continue  # 判错失败：跳过该题（不误报），宁缺毋滥
+        if not judge["is_wrong"]:
+            continue  # 判为正确，不纳入错题
+        judged_wrong += 1
+        items.append({
+            "question_no": str(q.get("question_no", "")).strip(),
+            "question_text": question_text,
+            "student_answer": student_answer,
+            "error_type": judge["error_type"],
+            "knowledge_point": knowledge_point,
+            "correct_answer": judge["correct_answer"],
+            "solution": judge["solution"],
+            "bbox": _parse_bbox(q.get("bbox")),
+        })
+
+    if not items:
+        return {"ok": False, "raw": raw,
+                "error": "提取到题目但判对错未发现错题（可能全对，或作答/判分信息不足）。"
+                         "如确有错题，请重拍更清晰的整页试卷再试。"}
     return {"ok": True, "mistakes": items, "raw": raw}
 
 
