@@ -3,6 +3,17 @@ const $ = (id) => document.getElementById(id);
 const TOKEN_KEY = 'score_token';
 let ME = null; // {id, phone, nickname}
 let META = null; // /api/meta 返回的部署开关
+let CUR_STUDENT_ID = null; // 当前选中的学生档案 id（null 表示尚未加载）
+
+// 需要自动注入 student_id 的业务数据接口（按前缀匹配）。
+// 这些接口都按「当前学生」隔离数据；auth/meta/students/settings/admin 等不需要。
+const STUDENT_SCOPED_PATHS = [
+  '/api/exams', '/api/curve', '/api/mistakes', '/api/weakpoints', '/api/review',
+];
+
+function _isStudentScoped(path) {
+  return STUDENT_SCOPED_PATHS.some(p => path === p || path.startsWith(p + '/') || path.startsWith(p + '?'));
+}
 
 // 全局错误横幅：任何未捕获的 JS 错误直接显示在页面上，方便远程定位
 window.addEventListener('error', (e) => {
@@ -19,6 +30,21 @@ window.addEventListener('error', (e) => {
 
 // ---------------- 请求封装（自动带 token，401 弹登录） ----------------
 async function api(path, opts = {}) {
+  // 多学生隔离：对业务数据接口自动注入当前 student_id（GET 走 query，POST 走 body）
+  if (CUR_STUDENT_ID != null && _isStudentScoped(path)) {
+    if (opts.method === 'POST' && opts.body) {
+      try {
+        const b = JSON.parse(opts.body);
+        if (b && typeof b === 'object' && b.student_id == null) b.student_id = CUR_STUDENT_ID;
+        opts = Object.assign({}, opts, { body: JSON.stringify(b) });
+      } catch (_) { /* body 非 JSON 则跳过 */ }
+    } else if (opts.method === 'POST') {
+      opts = Object.assign({}, opts, { body: JSON.stringify({ student_id: CUR_STUDENT_ID }) });
+    } else {
+      const sep = path.includes('?') ? '&' : '?';
+      path = path + sep + 'student_id=' + encodeURIComponent(CUR_STUDENT_ID);
+    }
+  }
   const headers = Object.assign({}, opts.headers || {});
   const token = localStorage.getItem(TOKEN_KEY);
   if (token) headers['Authorization'] = 'Bearer ' + token;
@@ -123,6 +149,10 @@ function enterApp() {
 // 退出/未登录首页：不弹登录框，只留一个空白的成绩曲线页 + 登录入口
 function showGuest(msg) {
   ME = null;
+  CUR_STUDENT_ID = null;
+  _students = [];
+  const sw = $('student-switcher');
+  if (sw) sw.classList.add('hidden');
   document.body.classList.add('guest');
   document.querySelectorAll('.auth-gate').forEach(m => m.classList.add('hidden'));
   $('user-area').classList.add('hidden');
@@ -1876,6 +1906,7 @@ async function boot() {
     ME = d.user;
     hideAuth();
     applyUser();
+    await loadStudents();   // 先加载学生档案，确定当前学生，再拉业务数据
     initData();
   } catch (_) {
     localStorage.removeItem(TOKEN_KEY);
@@ -1888,6 +1919,69 @@ function initData() {
   loadExamList();
   loadExamOptions().catch(() => {});
 }
+
+// ---------------- 学生档案（多孩子） ----------------
+let _students = []; // [{id, name, ...}]
+
+async function loadStudents() {
+  try {
+    const d = await api('/api/students');
+    _students = d.students || [];
+    const def = d.default_student_id;
+    // 恢复上次选的学生（localStorage），没有则用默认第一个
+    const saved = localStorage.getItem('score_student_id');
+    let sid = saved && _students.some(s => String(s.id) === String(saved))
+      ? parseInt(saved, 10) : def;
+    if (!_students.some(s => s.id === sid)) sid = _students[0]?.id;
+    CUR_STUDENT_ID = sid || null;
+    renderStudentSwitcher();
+  } catch (_) { /* 401 已处理 */ }
+}
+
+function renderStudentSwitcher() {
+  const box = $('student-switcher');
+  if (!box) return;
+  if (!_students.length) { box.classList.add('hidden'); return; }
+  box.classList.remove('hidden');
+  const sel = $('student-select');
+  sel.innerHTML = _students.map(s =>
+    `<option value="${s.id}" ${s.id === CUR_STUDENT_ID ? 'selected' : ''}>${esc(s.name)}</option>`).join('');
+}
+
+// 切换学生：更新当前学生并重拉所有 tab 数据
+window.switchStudent = async function() {
+  const sid = parseInt($('student-select').value, 10);
+  if (sid === CUR_STUDENT_ID) return;
+  CUR_STUDENT_ID = sid;
+  localStorage.setItem('score_student_id', String(sid));
+  // 清空旧学生残留数据，重拉
+  loadSubjects();
+  loadExamList();
+  loadExamOptions().catch(() => {});
+  loadMistakeList();
+  loadWeak();
+  // 当前可见的 tab 重新渲染
+  const active = document.querySelector('.tabs button.active');
+  if (active && active.dataset.tab === 'review') loadReview();
+};
+
+// 新增学生
+window.addStudent = async function() {
+  const name = (prompt('请输入新学生的名字（如「二宝」）：') || '').trim();
+  if (!name) return;
+  try {
+    await postJSON('/api/students', { name });
+    await loadStudents();
+    // 切到新学生
+    const s = _students.find(x => x.name === name);
+    if (s) {
+      CUR_STUDENT_ID = s.id;
+      localStorage.setItem('score_student_id', String(s.id));
+      renderStudentSwitcher();
+      loadSubjects(); loadExamList(); loadMistakeList(); loadWeak();
+    }
+  } catch (e) { alert(e.message); }
+};
 
 function esc(s) {
   return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;')

@@ -13,7 +13,9 @@
     POST /api/auth/logout        登出（token 作废）
     GET  /api/auth/me            当前用户信息
     GET  /api/auth/reset-mode    重置方式（现统一为 code 短信验证码）
-  业务（全部要求登录，按 user_id 隔离）：
+  业务（全部要求登录，按 user_id + student_id 隔离）：
+    GET  /api/students          学生档案列表（首次触发惰性迁移建默认档案）
+    POST /api/students          新建学生档案
     POST /api/extract/scores     上传成绩表照片 -> 提取(不落库，原图存 uploads/<user_id>/tmp/)
     POST /api/extract/mistakes   上传试卷照片   -> 提取错题(不落库)
     POST /api/exams              新建考试 + 写入成绩(用户确认后)
@@ -84,10 +86,54 @@ def _bearer(request: Request) -> dict:
     return require_user(request.headers.get("authorization"))
 
 
+def _require_student(user: dict, student_id: int | None = None) -> int:
+    """解析并校验「当前学生」：显式传 student_id 用传的，缺省取该用户第一个学生档案。
+
+    惰性迁移：用户升级后首次访问业务接口时，若无学生档案则自动建一个「我的孩子」，
+    并把 student_id=0 的历史数据归进去——老用户数据不丢、不串。
+    返回有效的 student_id；student_id 传了但不是本人档案则 _err(403)。
+    """
+    if student_id is not None:
+        if not db.get_student(user["id"], student_id):
+            _err(403, "该学生档案不存在或不是你的")
+        return student_id
+    res = db.ensure_default_student(user["id"])
+    return res["student"]["id"]
+
+
 # ---------------------------------------------------------------- 认证接口
 
 def _err(status: int, msg: str):
     raise HTTPException(status, msg)
+
+
+# ---------------------------------------------------------------- 学生档案（多孩子）
+
+@app.get("/api/students")
+def list_students(request: Request):
+    """当前账号的学生档案列表。首次调用会触发惰性迁移（无档案则建默认「我的孩子」）。"""
+    user = _bearer(request)
+    students = db.list_students(user["id"])
+    if not students:
+        # 惰性迁移：老用户第一次访问，建默认档案并归拢历史数据
+        res = db.ensure_default_student(user["id"])
+        students = [res["student"]]
+    return {"students": students, "default_student_id": students[0]["id"]}
+
+
+@app.post("/api/students")
+def create_student(payload: dict, request: Request):
+    """新建学生档案（如「二宝」）。同名已存在返回 409。"""
+    user = _bearer(request)
+    name = (payload.get("name") or "").strip()
+    if not name:
+        _err(400, "学生名字不能为空")
+    if len(name) > 20:
+        _err(400, "学生名字最长 20 个字符")
+    sid = db.add_student(user["id"], name)
+    if sid is None:
+        _err(409, "已存在同名的学生档案")
+    return {"ok": True, "student_id": sid}
 
 
 @app.get("/api/meta")
@@ -720,11 +766,12 @@ def _parse_exam_date(raw: str) -> str | None:
 
 @app.post("/api/exams")
 def create_exam(payload: dict, request: Request):
-    """用户确认提取结果后调用：建考试 + 写成绩。payload 含 name/exam_date/scores[]。
+    """用户确认提取结果后调用：建考试 + 写成绩。payload 含 name/exam_date/scores[]/student_id。
 
     同名同日期已存在时返回 409 并带 duplicate/exam_id，前端据此问「覆盖还是新建」；
     用户选覆盖则带 overwrite=true 重发，复用原 exam_id 覆盖成绩（F6）。"""
     user = _bearer(request)
+    sid = _require_student(user, payload.get("student_id"))
     name = (payload.get("name") or "").strip()
     raw_date = (payload.get("exam_date") or "").strip()
     scores = payload.get("scores") or []
@@ -748,7 +795,7 @@ def create_exam(payload: dict, request: Request):
     if errs:
         _err(400, "成绩校验未通过，本次未入库：" + _score_err_text(errs))
 
-    dup = db.find_exam(user["id"], name, exam_date)
+    dup = db.find_exam(user["id"], sid, name, exam_date)
     overwrite = bool(payload.get("overwrite"))
     if dup and not overwrite:
         return JSONResponse(status_code=409, content={
@@ -760,21 +807,22 @@ def create_exam(payload: dict, request: Request):
         })
 
     exam_id = dup["id"] if dup else db.add_exam(
-        user["id"], name, exam_date, payload.get("note", ""), payload.get("image", ""))
+        user["id"], sid, name, exam_date, payload.get("note", ""), payload.get("image", ""))
     if payload.get("image"):
         # 覆盖/新建时把缩略图路径挂到考试（新建时 add_exam 已带，这里兜底覆盖场景）
-        db.set_exam_image(user["id"], exam_id, payload["image"])
-    n = db.upsert_scores(user["id"], exam_id, scores)
+        db.set_exam_image(user["id"], sid, exam_id, payload["image"])
+    n = db.upsert_scores(user["id"], sid, exam_id, scores)
     return {"ok": True, "exam_id": exam_id, "saved": n, "overwritten": bool(dup)}
 
 
 @app.get("/api/exams")
-def list_exams(request: Request):
-    """考试列表（仅本人的），每条附带该考试已录的成绩，供「我的考试」管理和改分。"""
+def list_exams(request: Request, student_id: int | None = None):
+    """考试列表（本人本学生），每条附带该考试已录的成绩，供「我的考试」管理和改分。"""
     user = _bearer(request)
-    exams = db.list_exams(user["id"])
+    sid = _require_student(user, student_id)
+    exams = db.list_exams(user["id"], sid)
     by_exam: dict[int, list[dict]] = {}
-    for r in db.list_scores(user["id"]):
+    for r in db.list_scores(user["id"], sid):
         by_exam.setdefault(r["exam_id"], []).append({
             "subject": r["subject"], "score": r["score"], "full_score": r["full_score"],
             "rank": r["rank"], "rank_total": r["rank_total"], "score_rate": r["score_rate"],
@@ -785,13 +833,14 @@ def list_exams(request: Request):
 
 
 @app.delete("/api/exams/{exam_id}")
-def delete_exam(exam_id: int, request: Request):
+def delete_exam(exam_id: int, request: Request, student_id: int | None = None):
     """删除考试及其全部成绩、错题（外键级联）。录错的考试终于能删掉了（F6）。"""
     user = _bearer(request)
-    exam = db.get_exam(user["id"], exam_id)
+    sid = _require_student(user, student_id)
+    exam = db.get_exam(user["id"], sid, exam_id)
     if not exam:
         _err(403, "该考试不存在或不是你的数据")
-    db.delete_exam(user["id"], exam_id)
+    db.delete_exam(user["id"], sid, exam_id)
     _delete_exam_image(user["id"], exam.get("image") or "")
     return {"ok": True, "deleted": exam_id}
 
@@ -813,16 +862,18 @@ def _delete_exam_image(user_id: int, image: str) -> None:
 
 
 @app.post("/api/exams/{exam_id}/scores")
-def update_exam_score(exam_id: int, payload: dict, request: Request):
+def update_exam_score(exam_id: int, payload: dict, request: Request,
+                      student_id: int | None = None):
     """改单科成绩（F6）：payload 带 subject + 要改的字段，未传的字段沿用原值。
     score_rate 由后端重算，不接受前端传入。"""
     user = _bearer(request)
-    if not db.get_exam(user["id"], exam_id):
+    sid = _require_student(user, student_id)
+    if not db.get_exam(user["id"], sid, exam_id):
         _err(403, "该考试不存在或不是你的数据")
     subject = (payload.get("subject") or "").strip()
     if not subject:
         _err(400, "缺 subject 参数")
-    cur = next((r for r in db.list_scores(user["id"], exam_id)
+    cur = next((r for r in db.list_scores(user["id"], sid, exam_id)
                 if r["subject"] == subject), None)
     if cur is None:
         _err(404, f"该考试下没有「{subject}」这一科")
@@ -833,24 +884,25 @@ def update_exam_score(exam_id: int, payload: dict, request: Request):
     errs = _validate_scores([merged])
     if errs:
         _err(400, "改分校验未通过：" + _score_err_text(errs))
-    db.update_score(user["id"], exam_id, subject, merged)
+    db.update_score(user["id"], sid, exam_id, subject, merged)
     return {"ok": True}
 
 
 # ---------------------------------------------------------------- 曲线
 
 @app.get("/api/curve")
-def curve(request: Request, subject: str | None = None):
+def curve(request: Request, subject: str | None = None, student_id: int | None = None):
     """某科跨考试曲线：绝对分 + 得分率双轴，附两条红线阈值。按考试日期升序。
-    标题用昵称显示（昵称不参与登录和隔离逻辑，身份永远是 user_id）。
+    标题用昵称显示（昵称不参与登录和隔离逻辑，身份永远是 user_id + student_id）。
     注意：subject 设为可选，先鉴权再校验参数——未登录时不能因缺参先返回 422 暴露接口签名。
 
     subject 为空（前端首次加载用它拉科目列表）时**不报错**，返回空 points + 全部科目：
     约定是「无科目 → 空列表」，不是「无参数 → 400」。原实现返回 400，前端 catch 静默吞掉，
     导致科目下拉永远为空、初始曲线不渲染（F10）。"""
     user = _bearer(request)
-    exams = db.list_exams(user["id"])
-    rows = db.list_scores(user["id"])
+    sid = _require_student(user, student_id)
+    exams = db.list_exams(user["id"], sid)
+    rows = db.list_scores(user["id"], sid)
     settings = db.get_settings(user["id"])
 
     subject = (subject or "").strip()
@@ -911,6 +963,7 @@ def confirm_mistakes(payload: dict, request: Request):
     用户没有建过任何考试时，允许直接填考试名新建一个空考试（只挂错题、无成绩），
     避免「错题必须挂在已有考试下、但又没有考试可挂」的死锁。"""
     user = _bearer(request)
+    sid = _require_student(user, payload.get("student_id"))
     exam_id = payload.get("exam_id")
     exam_name = (payload.get("exam_name") or "").strip()
     subject = (payload.get("subject") or "").strip()
@@ -925,21 +978,22 @@ def confirm_mistakes(payload: dict, request: Request):
             _err(400, "考试名最长 40 个字符")
         # 同名同日期的考试已存在则直接复用，避免错题散到两个同名考试里
         today = datetime.date.today().strftime("%Y-%m-%d")
-        dup = db.find_exam(user["id"], exam_name, today)
-        exam_id = dup["id"] if dup else db.add_exam(user["id"], exam_name, today)
-    if not db.get_exam(user["id"], int(exam_id)):
+        dup = db.find_exam(user["id"], sid, exam_name, today)
+        exam_id = dup["id"] if dup else db.add_exam(user["id"], sid, exam_name, today)
+    if not db.get_exam(user["id"], sid, int(exam_id)):
         _err(403, "该考试不存在或不是你的数据")
-    n = db.add_mistakes(user["id"], int(exam_id), subject, items, status="confirmed")
+    n = db.add_mistakes(user["id"], sid, int(exam_id), subject, items, status="confirmed")
     return {"ok": True, "saved": n}
 
 
 @app.post("/api/mistakes/update")
 def update_mistake(payload: dict, request: Request):
     user = _bearer(request)
+    sid = _require_student(user, payload.get("student_id"))
     mid = payload.get("id")
     if not mid:
         _err(400, "缺 id")
-    ok = db.update_mistake(user["id"], int(mid), payload.get("fields") or {})
+    ok = db.update_mistake(user["id"], sid, int(mid), payload.get("fields") or {})
     if not ok:
         _err(403, "该错题不存在或不是你的数据")
     return {"ok": True}
@@ -948,10 +1002,11 @@ def update_mistake(payload: dict, request: Request):
 @app.post("/api/mistakes/delete")
 def delete_mistakes(payload: dict, request: Request):
     user = _bearer(request)
+    sid = _require_student(user, payload.get("student_id"))
     ids = payload.get("ids") or []
     if not ids:
         _err(400, "缺 ids")
-    return {"ok": True, "deleted": db.delete_mistakes(user["id"], [int(i) for i in ids])}
+    return {"ok": True, "deleted": db.delete_mistakes(user["id"], sid, [int(i) for i in ids])}
 
 
 @app.get("/api/upload-thumb")
@@ -989,10 +1044,11 @@ def upload_thumb(request: Request, path: str, size: int | None = None):
 
 
 @app.get("/api/exams/{exam_id}/image")
-def exam_image(exam_id: int, request: Request):
-    """返回考试关联的缩略图（仅本人）。图片走鉴权接口而非静态目录，防止越权看图。"""
+def exam_image(exam_id: int, request: Request, student_id: int | None = None):
+    """返回考试关联的缩略图（仅本人本学生）。图片走鉴权接口而非静态目录，防止越权看图。"""
     user = _bearer(request)
-    exam = db.get_exam(user["id"], exam_id)
+    sid = _require_student(user, student_id)
+    exam = db.get_exam(user["id"], sid, exam_id)
     if not exam:
         _err(403, "该考试不存在或不是你的数据")
     image = exam.get("image") or ""
@@ -1010,9 +1066,11 @@ def exam_image(exam_id: int, request: Request):
 
 @app.get("/api/mistakes")
 def list_mistakes(request: Request, exam_id: int | None = None,
-                  subject: str | None = None, status: str | None = None):
+                  subject: str | None = None, status: str | None = None,
+                  student_id: int | None = None):
     user = _bearer(request)
-    return {"mistakes": db.list_mistakes(user["id"], exam_id, status, subject)}
+    sid = _require_student(user, student_id)
+    return {"mistakes": db.list_mistakes(user["id"], sid, exam_id, status, subject)}
 
 
 @app.post("/api/mistakes/solve")
@@ -1023,10 +1081,11 @@ def solve_mistake(payload: dict, request: Request):
     并显著标注「AI 生成，请核对」。返回原文供前端展示，落库 status=generated。
     """
     user = _bearer(request)
+    sid = _require_student(user, payload.get("student_id"))
     mid = payload.get("id")
     if not mid:
         _err(400, "缺 id")
-    m = db.get_mistake(user["id"], int(mid))
+    m = db.get_mistake(user["id"], sid, int(mid))
     if not m:
         _err(403, "该错题不存在或不是你的数据")
     if not (m.get("question_text") or "").strip():
@@ -1049,25 +1108,27 @@ def solve_mistake(payload: dict, request: Request):
     if not text.startswith("正确答案"):
         text = "正确答案：\n" + text
 
-    db.set_mistake_ai_solution(user["id"], int(mid), text, "generated")
+    db.set_mistake_ai_solution(user["id"], sid, int(mid), text, "generated")
     return {"ok": True, "ai_solution": text}
 
 
 @app.get("/api/weakpoints")
-def weakpoints(request: Request, subject: str | None = None):
+def weakpoints(request: Request, subject: str | None = None, student_id: int | None = None):
     user = _bearer(request)
-    return {"nickname": user["nickname"], "weakpoints": db.weak_points(user["id"], None, subject)}
+    sid = _require_student(user, student_id)
+    return {"nickname": user["nickname"], "weakpoints": db.weak_points(user["id"], sid, None, subject)}
 
 
 # ---------------------------------------------------------------- 错题重练
 
 @app.get("/api/review/today")
-def review_today(request: Request):
-    """今日重练清单：为该用户所有 confirmed 错题兜底补建复习计划，再返回今天到期的。
+def review_today(request: Request, student_id: int | None = None):
+    """今日重练清单：为该用户该学生的所有 confirmed 错题兜底补建复习计划，再返回今天到期的。
     返回 { nickname, today, total_due, items:[{plan_id, box, review_count, ...错题字段}] }。"""
     user = _bearer(request)
-    db.ensure_review_plans(user["id"])
-    items = db.list_due_reviews(user["id"])
+    sid = _require_student(user, student_id)
+    db.ensure_review_plans(user["id"], sid)
+    items = db.list_due_reviews(user["id"], sid)
     return {
         "nickname": user["nickname"],
         "today": datetime.date.today().isoformat(),
@@ -1081,11 +1142,12 @@ def review_answer(payload: dict, request: Request):
     """提交一道题「做对/做错」。correct=true 进下一记忆盒（间隔变长），false 归 0 盒。
     返回更新后的 box / due_date / interval，前端据此即时反馈「下次什么时候再练」。"""
     user = _bearer(request)
+    sid = _require_student(user, payload.get("student_id"))
     mid = payload.get("id")
     correct = payload.get("correct")
     if mid is None or correct is None:
         _err(400, "缺 id 或 correct")
-    plan = db.answer_review(user["id"], int(mid), bool(correct))
+    plan = db.answer_review(user["id"], sid, int(mid), bool(correct))
     if plan is None:
         _err(403, "该错题不存在或不是你的数据")
     return {"ok": True, **plan}

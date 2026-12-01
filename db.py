@@ -148,6 +148,17 @@ def init_db() -> None:
             UNIQUE(user_id, mistake_id)
         );
         CREATE INDEX IF NOT EXISTS idx_review_due ON review_plan(user_id, due_date);
+
+        -- 学生档案：一个账号可挂多个孩子，业务数据（考试/成绩/错题/复习）都归属到具体学生。
+        -- 数据隔离从 user_id 细化到 user_id + student_id——跨学生不串数据。
+        CREATE TABLE IF NOT EXISTS students (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            name       TEXT NOT NULL,                -- 学生昵称，如「小明」「大宝」
+            created_at TEXT NOT NULL,
+            UNIQUE(user_id, name)
+        );
+        CREATE INDEX IF NOT EXISTS idx_students_user ON students(user_id);
         """)
         # 老库迁移：业务表缺 user_id 列就补上（默认 0 = 无主数据）。
         # 必须在建索引之前补列，否则索引引用的 user_id 不存在。
@@ -167,13 +178,21 @@ def init_db() -> None:
         # V2：AI 补写的解题过程（与人工确认过的 solution 分开存，不覆盖）
         _ensure_column(c, "mistakes", "ai_solution", "TEXT")
         _ensure_column(c, "mistakes", "ai_solution_status", "TEXT")
+        # 多学生档案：业务表加 student_id（默认 0 = 未分配，待迁移归到默认学生）
+        _ensure_column(c, "exams", "student_id", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(c, "scores", "student_id", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(c, "mistakes", "student_id", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(c, "review_plan", "student_id", "INTEGER NOT NULL DEFAULT 0")
         c.executescript("""
         CREATE INDEX IF NOT EXISTS idx_exams_user ON exams(user_id);
+        CREATE INDEX IF NOT EXISTS idx_exams_student ON exams(user_id, student_id);
         CREATE INDEX IF NOT EXISTS idx_scores_exam ON scores(exam_id);
         CREATE INDEX IF NOT EXISTS idx_scores_user ON scores(user_id);
+        CREATE INDEX IF NOT EXISTS idx_scores_student ON scores(user_id, student_id);
         CREATE INDEX IF NOT EXISTS idx_mistakes_exam ON mistakes(exam_id);
         CREATE INDEX IF NOT EXISTS idx_mistakes_user ON mistakes(user_id);
         CREATE INDEX IF NOT EXISTS idx_mistakes_status ON mistakes(status);
+        CREATE INDEX IF NOT EXISTS idx_mistakes_student ON mistakes(user_id, student_id);
         """)
         _ensure_settings_row(c)
 
@@ -424,42 +443,46 @@ def set_setting(user_id: int, key: str, value) -> None:
 
 # ================= 考试（全部强制带 user_id） =================
 
-def add_exam(user_id: int, name: str, exam_date: str, note: str = "", image: str = "") -> int:
+def add_exam(user_id: int, student_id: int, name: str, exam_date: str,
+             note: str = "", image: str = "") -> int:
     with _db() as c:
-        cur = c.execute("INSERT INTO exams(user_id, name, exam_date, note, image) VALUES(?,?,?,?,?)",
-                        (user_id, name, exam_date, note, image))
+        cur = c.execute("INSERT INTO exams(user_id, student_id, name, exam_date, note, image) "
+                        "VALUES(?,?,?,?,?,?)",
+                        (user_id, student_id, name, exam_date, note, image))
         return cur.lastrowid
 
 
-def set_exam_image(user_id: int, exam_id: int, image: str) -> bool:
-    """把识别后生成的缩略图路径挂到考试上（带属主校验，只更新本人考试）。"""
+def set_exam_image(user_id: int, student_id: int, exam_id: int, image: str) -> bool:
+    """把识别后生成的缩略图路径挂到考试上（带属主+学生校验，只更新本人本学生考试）。"""
     with _db() as c:
-        cur = c.execute("UPDATE exams SET image=? WHERE id=? AND user_id=?",
-                        (image, exam_id, user_id))
+        cur = c.execute("UPDATE exams SET image=? WHERE id=? AND user_id=? AND student_id=?",
+                        (image, exam_id, user_id, student_id))
         return cur.rowcount > 0
 
 
-def list_exams(user_id: int) -> list[dict]:
+def list_exams(user_id: int, student_id: int) -> list[dict]:
     with _db() as c:
         return [dict(r) for r in c.execute(
-            "SELECT * FROM exams WHERE user_id=? ORDER BY exam_date ASC", (user_id,))]
+            "SELECT * FROM exams WHERE user_id=? AND student_id=? ORDER BY exam_date ASC",
+            (user_id, student_id))]
 
 
-def get_exam(user_id: int, exam_id: int) -> dict | None:
-    """带属主校验的取单条：不是本人的考试返回 None。"""
+def get_exam(user_id: int, student_id: int, exam_id: int) -> dict | None:
+    """带属主+学生校验的取单条：不是本人/本学生的考试返回 None。"""
     with _db() as c:
-        row = c.execute("SELECT * FROM exams WHERE id=? AND user_id=?",
-                        (exam_id, user_id)).fetchone()
+        row = c.execute("SELECT * FROM exams WHERE id=? AND user_id=? AND student_id=?",
+                        (exam_id, user_id, student_id)).fetchone()
         return dict(row) if row else None
 
 
-def find_exam(user_id: int, name: str, exam_date: str) -> dict | None:
-    """按 用户+考试名+日期 找已有考试，用于入库去重（F6）。
+def find_exam(user_id: int, student_id: int, name: str, exam_date: str) -> dict | None:
+    """按 用户+学生+考试名+日期 找已有考试，用于入库去重（F6）。
     返回最早那条，附带该考试已有的科目，方便前端提示「覆盖还是新建」。"""
     with _db() as c:
         row = c.execute(
-            "SELECT * FROM exams WHERE user_id=? AND name=? AND exam_date=? ORDER BY id LIMIT 1",
-            (user_id, name, exam_date)).fetchone()
+            "SELECT * FROM exams WHERE user_id=? AND student_id=? AND name=? AND exam_date=? "
+            "ORDER BY id LIMIT 1",
+            (user_id, student_id, name, exam_date)).fetchone()
         if not row:
             return None
         exam = dict(row)
@@ -468,11 +491,12 @@ def find_exam(user_id: int, name: str, exam_date: str) -> dict | None:
         return exam
 
 
-def delete_exam(user_id: int, exam_id: int) -> bool:
-    """删除考试：带属主校验。成绩与错题靠外键 ON DELETE CASCADE 一起清掉
-    （_conn() 已开 PRAGMA foreign_keys=ON）。不是本人的考试返回 False。"""
+def delete_exam(user_id: int, student_id: int, exam_id: int) -> bool:
+    """删除考试：带属主+学生校验。成绩与错题靠外键 ON DELETE CASCADE 一起清掉
+    （_conn() 已开 PRAGMA foreign_keys=ON）。不是本人/本学生的考试返回 False。"""
     with _db() as c:
-        cur = c.execute("DELETE FROM exams WHERE id=? AND user_id=?", (exam_id, user_id))
+        cur = c.execute("DELETE FROM exams WHERE id=? AND user_id=? AND student_id=?",
+                        (exam_id, user_id, student_id))
         return cur.rowcount > 0
 
 
@@ -533,12 +557,14 @@ def merge_duplicate_exams(user_id: int | None = None) -> list[dict]:
     return groups
 
 
-def update_score(user_id: int, exam_id: int, subject: str, fields: dict) -> bool:
+def update_score(user_id: int, student_id: int, exam_id: int, subject: str,
+                 fields: dict) -> bool:
     """改单科成绩（F6）：只改传进来的字段，score_rate 随 score/full_score 重算。
-    带属主校验：考试不是本人 / 该科不存在都返回 False。"""
+    带属主+学生校验：考试不是本人/本学生 / 该科不存在都返回 False。"""
     with _db() as c:
-        row = c.execute("SELECT * FROM scores WHERE exam_id=? AND user_id=? AND subject=?",
-                        (exam_id, user_id, subject)).fetchone()
+        row = c.execute(
+            "SELECT * FROM scores WHERE exam_id=? AND user_id=? AND student_id=? AND subject=?",
+            (exam_id, user_id, student_id, subject)).fetchone()
         if not row:
             return False
         cur = dict(row)
@@ -554,7 +580,7 @@ def update_score(user_id: int, exam_id: int, subject: str, fields: dict) -> bool
 
 # ================= 成绩 =================
 
-def upsert_scores(user_id: int, exam_id: int, rows: list[dict]) -> int:
+def upsert_scores(user_id: int, student_id: int, exam_id: int, rows: list[dict]) -> int:
     """批量写入一次考试的多科成绩。rows 每项含 subject/score/full_score/rank/rank_total。
     同一 (exam_id, subject) 覆盖写，返回写入条数。"""
     n = 0
@@ -564,31 +590,33 @@ def upsert_scores(user_id: int, exam_id: int, rows: list[dict]) -> int:
             full = float(r["full_score"])
             rate = round(score / full * 100, 2) if full else 0.0
             c.execute(
-                "INSERT INTO scores(user_id,exam_id,subject,score,full_score,rank,rank_total,score_rate) "
-                "VALUES(?,?,?,?,?,?,?,?) "
+                "INSERT INTO scores(user_id,student_id,exam_id,subject,score,full_score,rank,rank_total,score_rate) "
+                "VALUES(?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(exam_id,subject) DO UPDATE SET "
-                "user_id=excluded.user_id, score=excluded.score, full_score=excluded.full_score, "
+                "user_id=excluded.user_id, student_id=excluded.student_id, "
+                "score=excluded.score, full_score=excluded.full_score, "
                 "rank=excluded.rank, rank_total=excluded.rank_total, score_rate=excluded.score_rate",
-                (user_id, exam_id, r["subject"], score, full,
+                (user_id, student_id, exam_id, r["subject"], score, full,
                  r.get("rank"), r.get("rank_total"), rate))
             n += 1
     return n
 
 
-def list_scores(user_id: int, exam_id: int | None = None) -> list[dict]:
+def list_scores(user_id: int, student_id: int, exam_id: int | None = None) -> list[dict]:
     with _db() as c:
         if exam_id is None:
             return [dict(r) for r in c.execute(
-                "SELECT * FROM scores WHERE user_id=?", (user_id,))]
+                "SELECT * FROM scores WHERE user_id=? AND student_id=?",
+                (user_id, student_id))]
         return [dict(r) for r in c.execute(
-            "SELECT * FROM scores WHERE user_id=? AND exam_id=? ORDER BY subject",
-            (user_id, exam_id))]
+            "SELECT * FROM scores WHERE user_id=? AND student_id=? AND exam_id=? ORDER BY subject",
+            (user_id, student_id, exam_id))]
 
 
 # ================= 错题 =================
 
-def add_mistakes(user_id: int, exam_id: int, subject: str, items: list[dict],
-                 status: str = "pending") -> int:
+def add_mistakes(user_id: int, student_id: int, exam_id: int, subject: str,
+                 items: list[dict], status: str = "pending") -> int:
     """批量写入一次考试某科的错题。items 每项含 question_no/question_text/student_answer/
     error_type/knowledge_point/correct_answer/solution。默认 pending 待确认，确认后才算数。"""
     now = _now()
@@ -596,10 +624,10 @@ def add_mistakes(user_id: int, exam_id: int, subject: str, items: list[dict],
     with _db() as c:
         for it in items:
             c.execute(
-                "INSERT INTO mistakes(user_id,exam_id,subject,question_no,question_text,"
+                "INSERT INTO mistakes(user_id,student_id,exam_id,subject,question_no,question_text,"
                 "student_answer,error_type,knowledge_point,correct_answer,solution,question_image,status,created_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (user_id, exam_id, subject, it.get("question_no"), it.get("question_text"),
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (user_id, student_id, exam_id, subject, it.get("question_no"), it.get("question_text"),
                  it.get("student_answer"), it.get("error_type"),
                  it.get("knowledge_point"), it.get("correct_answer"), it.get("solution"),
                  it.get("question_image"), status, now))
@@ -607,60 +635,61 @@ def add_mistakes(user_id: int, exam_id: int, subject: str, items: list[dict],
     return n
 
 
-def confirm_mistakes(user_id: int, ids: list[int]) -> int:
-    """把指定错题从 pending 转 confirmed（用户确认后调用）。只动本人的错题。"""
+def confirm_mistakes(user_id: int, student_id: int, ids: list[int]) -> int:
+    """把指定错题从 pending 转 confirmed（用户确认后调用）。只动本人本学生的错题。"""
     with _db() as c:
         q = ",".join("?" * len(ids))
         cur = c.execute(
-            f"UPDATE mistakes SET status='confirmed' WHERE id IN ({q}) AND user_id=?",
-            [*ids, user_id])
+            f"UPDATE mistakes SET status='confirmed' WHERE id IN ({q}) AND user_id=? AND student_id=?",
+            [*ids, user_id, student_id])
         return cur.rowcount
 
 
-def update_mistake(user_id: int, mid: int, fields: dict) -> bool:
-    """用户修改某条错题后回写。fields 只更新传入的键。返回是否确实动到了本人的记录。"""
+def update_mistake(user_id: int, student_id: int, mid: int, fields: dict) -> bool:
+    """用户修改某条错题后回写。fields 只更新传入的键。返回是否确实动到了本人本学生的记录。"""
     allowed = {"question_no", "question_text", "student_answer",
                "error_type", "knowledge_point", "correct_answer", "solution"}
     sets = {k: v for k, v in fields.items() if k in allowed}
     if not sets:
         return False
     cols = ", ".join(f"{k}=?" for k in sets)
-    vals = list(sets.values()) + [mid, user_id]
+    vals = list(sets.values()) + [mid, user_id, student_id]
     with _db() as c:
-        cur = c.execute(f"UPDATE mistakes SET {cols} WHERE id=? AND user_id=?", vals)
+        cur = c.execute(f"UPDATE mistakes SET {cols} WHERE id=? AND user_id=? AND student_id=?",
+                        vals)
         return cur.rowcount > 0
 
 
-def delete_mistakes(user_id: int, ids: list[int]) -> int:
+def delete_mistakes(user_id: int, student_id: int, ids: list[int]) -> int:
     with _db() as c:
         q = ",".join("?" * len(ids))
-        cur = c.execute(f"DELETE FROM mistakes WHERE id IN ({q}) AND user_id=?",
-                        [*ids, user_id])
+        cur = c.execute(f"DELETE FROM mistakes WHERE id IN ({q}) AND user_id=? AND student_id=?",
+                        [*ids, user_id, student_id])
         return cur.rowcount
 
 
-def get_mistake(user_id: int, mid: int) -> dict | None:
+def get_mistake(user_id: int, student_id: int, mid: int) -> dict | None:
     """取单条错题（校验归属）。返回 dict 或 None。"""
     with _db() as c:
-        row = c.execute("SELECT * FROM mistakes WHERE id=? AND user_id=?",
-                        (mid, user_id)).fetchone()
+        row = c.execute("SELECT * FROM mistakes WHERE id=? AND user_id=? AND student_id=?",
+                        (mid, user_id, student_id)).fetchone()
         return dict(row) if row else None
 
 
-def set_mistake_ai_solution(user_id: int, mid: int, ai_solution: str,
+def set_mistake_ai_solution(user_id: int, student_id: int, mid: int, ai_solution: str,
                             status: str) -> bool:
     """写入 AI 补写的解题过程（单独字段，不碰人工确认过的 solution）。"""
     with _db() as c:
         cur = c.execute(
             "UPDATE mistakes SET ai_solution=?, ai_solution_status=? "
-            "WHERE id=? AND user_id=?",
-            (ai_solution, status, mid, user_id))
+            "WHERE id=? AND user_id=? AND student_id=?",
+            (ai_solution, status, mid, user_id, student_id))
         return cur.rowcount > 0
 
 
-def list_mistakes(user_id: int, exam_id: int | None = None, status: str | None = None,
-                  subject: str | None = None) -> list[dict]:
-    conds, params = ["user_id=?"], [user_id]
+def list_mistakes(user_id: int, student_id: int, exam_id: int | None = None,
+                  status: str | None = None, subject: str | None = None) -> list[dict]:
+    conds, params = ["user_id=?", "student_id=?"], [user_id, student_id]
     if exam_id is not None:
         conds.append("exam_id=?")
         params.append(exam_id)
@@ -678,10 +707,10 @@ def list_mistakes(user_id: int, exam_id: int | None = None, status: str | None =
 
 # ================= 薄弱点统计 =================
 
-def weak_points(user_id: int, exam_id: int | None = None,
+def weak_points(user_id: int, student_id: int, exam_id: int | None = None,
                 subject: str | None = None) -> list[dict]:
     """按知识点统计薄弱点：只统计 confirmed 错题。返回 [{knowledge_point, cnt, error_types}]。"""
-    conds, params = ["status='confirmed'", "user_id=?"], [user_id]
+    conds, params = ["status='confirmed'", "user_id=?", "student_id=?"], [user_id, student_id]
     if exam_id is not None:
         conds.append("exam_id=?")
         params.append(exam_id)
@@ -698,7 +727,7 @@ def weak_points(user_id: int, exam_id: int | None = None,
 
 # ================= 错题重练（简化艾宾浩斯） =================
 
-def ensure_review_plans(user_id: int) -> int:
+def ensure_review_plans(user_id: int, student_id: int) -> int:
     """为所有已确认（confirmed）错题补建复习计划（缺哪条补哪条，已存在不动）。
     新确认的错题、以及功能上线前就存在的 confirmed 错题，都会在打开「今日重练」时
     被兜底补齐——box=0、due_date=今天（立即进入复习）。返回本次新增的计划数。"""
@@ -706,19 +735,20 @@ def ensure_review_plans(user_id: int) -> int:
     n = 0
     with _db() as c:
         rows = c.execute(
-            "SELECT id FROM mistakes WHERE user_id=? AND status='confirmed'",
-            (user_id,)).fetchall()
+            "SELECT id FROM mistakes WHERE user_id=? AND student_id=? AND status='confirmed'",
+            (user_id, student_id)).fetchall()
         for r in rows:
             cur = c.execute(
-                "INSERT INTO review_plan(user_id, mistake_id, box, due_date) VALUES(?,?,0,?) "
+                "INSERT INTO review_plan(user_id, student_id, mistake_id, box, due_date) "
+                "VALUES(?,?,?,0,?) "
                 "ON CONFLICT(user_id, mistake_id) DO NOTHING",
-                (user_id, r["id"], today))
+                (user_id, student_id, r["id"], today))
             n += cur.rowcount
     return n
 
 
-def list_due_reviews(user_id: int) -> list[dict]:
-    """返回该用户今天到期、待复习的错题（含错题详情，JOIN mistakes）。
+def list_due_reviews(user_id: int, student_id: int) -> list[dict]:
+    """返回该用户该学生今天到期、待复习的错题（含错题详情，JOIN mistakes）。
     按 due_date、id 排序，稳定可预期。"""
     today = datetime.now().strftime("%Y-%m-%d")
     with _db() as c:
@@ -726,19 +756,19 @@ def list_due_reviews(user_id: int) -> list[dict]:
             "SELECT rp.id AS plan_id, rp.box, rp.review_count, rp.due_date, "
             "       m.* "
             "FROM review_plan rp JOIN mistakes m ON m.id=rp.mistake_id "
-            "WHERE rp.user_id=? AND rp.due_date<=? AND m.status='confirmed' "
-            "ORDER BY rp.due_date, m.id", (user_id, today))]
+            "WHERE rp.user_id=? AND rp.student_id=? AND rp.due_date<=? AND m.status='confirmed' "
+            "ORDER BY rp.due_date, m.id", (user_id, student_id, today))]
     return rows
 
 
-def answer_review(user_id: int, mistake_id: int, correct: bool) -> dict | None:
+def answer_review(user_id: int, student_id: int, mistake_id: int, correct: bool) -> dict | None:
     """记录一次复习结果：做对 box+1、做错归 0；按新 box 定下次复习日期。
     返回更新后的计划（含新 box / 新 due_date），供前端即时反馈；
-    错题不存在或不是本人返回 None。"""
+    错题不存在或不是本人本学生返回 None。"""
     with _db() as c:
         row = c.execute(
-            "SELECT * FROM review_plan WHERE user_id=? AND mistake_id=?",
-            (user_id, mistake_id)).fetchone()
+            "SELECT * FROM review_plan WHERE user_id=? AND student_id=? AND mistake_id=?",
+            (user_id, student_id, mistake_id)).fetchone()
         if not row:
             return None
         box = row["box"] + 1 if correct else 0
@@ -748,9 +778,68 @@ def answer_review(user_id: int, mistake_id: int, correct: bool) -> dict | None:
         due = (datetime.now() + timedelta(days=interval)).strftime("%Y-%m-%d")
         c.execute(
             "UPDATE review_plan SET box=?, due_date=?, last_review=?, review_count=review_count+1 "
-            "WHERE user_id=? AND mistake_id=?",
-            (box, due, _now(), user_id, mistake_id))
+            "WHERE user_id=? AND student_id=? AND mistake_id=?",
+            (box, due, _now(), user_id, student_id, mistake_id))
         return {"box": box, "due_date": due, "interval": interval}
+
+
+# ================= 学生档案（多孩子） =================
+
+def list_students(user_id: int) -> list[dict]:
+    """某账号下的学生档案列表，按创建时间升序。"""
+    with _db() as c:
+        return [dict(r) for r in c.execute(
+            "SELECT * FROM students WHERE user_id=? ORDER BY id", (user_id,))]
+
+
+def get_student(user_id: int, student_id: int) -> dict | None:
+    """取单个学生档案（校验归属，不是本人的返回 None）。"""
+    with _db() as c:
+        row = c.execute("SELECT * FROM students WHERE id=? AND user_id=?",
+                        (student_id, user_id)).fetchone()
+        return dict(row) if row else None
+
+
+def add_student(user_id: int, name: str) -> int | None:
+    """新建学生档案。同名已存在返回 None（调用方先查重，这里再兜一层唯一约束）。"""
+    name = (name or "").strip()
+    if not name:
+        return None
+    with _db() as c:
+        try:
+            cur = c.execute("INSERT INTO students(user_id, name, created_at) VALUES(?,?,?)",
+                            (user_id, name, _now()))
+            return cur.lastrowid
+        except sqlite3.IntegrityError:
+            return None
+
+
+def ensure_default_student(user_id: int) -> dict:
+    """惰性迁移：确保该用户至少有一个学生档案；没有就建一个默认的「我的孩子」，
+    并把 student_id=0 的历史数据（考试/成绩/错题/复习计划）全部归到该默认档案。
+
+    这是「首次登录引导创建」的兜底实现：老用户升级后第一次访问业务接口时，
+    数据会自动落到一个默认档案里，用户之后可在前端改名/加第二个孩子。
+    返回 { student, migrated:{exams,scores,mistakes,review_plan} }。"""
+    migrated = {"exams": 0, "scores": 0, "mistakes": 0, "review_plan": 0}
+    with _db() as c:
+        row = c.execute("SELECT * FROM students WHERE user_id=? ORDER BY id LIMIT 1",
+                        (user_id,)).fetchone()
+        if not row:
+            cur = c.execute("INSERT INTO students(user_id, name, created_at) VALUES(?,?,?)",
+                            (user_id, "我的孩子", _now()))
+            student_id = cur.lastrowid
+            student = {"id": student_id, "user_id": user_id, "name": "我的孩子"}
+        else:
+            student = dict(row)
+            student_id = student["id"]
+        # 把 student_id=0 的老数据归到该默认档案（跨表，宁保不丢）
+        for table in ("exams", "scores", "mistakes", "review_plan"):
+            cur = c.execute(f"UPDATE {table} SET student_id=? "
+                            f"WHERE user_id=? AND student_id=0",
+                            (student_id, user_id))
+            migrated[table] = cur.rowcount
+    return {"student": student, "migrated": migrated}
 
 
 # ================= 迁移工具（老数据归属） =================

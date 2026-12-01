@@ -36,6 +36,12 @@ header h1{font-size:19px;margin:0;display:flex;align-items:center;gap:10px;font-
 .tabs button:hover{color:var(--primary);border-color:var(--primary);}
 .tabs button.active{background:linear-gradient(135deg,var(--primary),var(--primary-2));
   color:#fff;border-color:transparent;box-shadow:0 4px 12px rgba(99,102,241,.35);}
+.student-switcher{display:flex;align-items:center;gap:6px;}
+.student-label{font-size:13px;color:var(--muted);margin-right:2px;}
+.student-switcher select{border:1px solid var(--line);background:var(--card);color:var(--text);
+  padding:7px 10px;border-radius:999px;font-size:14px;cursor:pointer;max-width:140px;}
+.student-switcher select:focus{outline:none;border-color:var(--primary);}
+.student-switcher .ghost{padding:7px 12px;font-size:13px;white-space:nowrap;}
 main{max-width:1200px;margin:0 auto;padding:24px;}
 .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
   padding:22px;margin-bottom:20px;box-shadow:var(--shadow);}
@@ -336,6 +342,12 @@ body.guest #card-upload,body.guest #card-exams{display:none;}
     <button data-tab="weak">薄弱点</button>
     <button data-tab="review">错题重练</button>
     <button data-tab="admin" id="tab-admin-btn" class="hidden">用户管理</button>
+  </div>
+  <!-- 学生切换器：一个账号多个孩子，切换当前查看/录入的学生 -->
+  <div class="student-switcher hidden" id="student-switcher">
+    <label class="student-label" for="student-select">孩子</label>
+    <select id="student-select" onchange="switchStudent()"></select>
+    <button class="ghost" type="button" id="btn-add-student" onclick="addStudent()" title="新增一个孩子">＋ 加孩子</button>
   </div>
   <!-- 已登录：头像 + 下拉菜单（昵称/手机号、改昵称、改密码、退出登录） -->
   <div class="user-area hidden" id="user-area">
@@ -653,6 +665,6 @@ body.guest #card-upload,body.guest #card-exams{display:none;}
 <!-- 报告导出（PDF）：屏幕隐藏，打印时填充内容 -->
 <div id="report-pdf"></div>
 
-<script src="/static/app.js?v=20261201a"></script>
+<script src="/static/app.js?v=20261201b"></script>
 </body>
 </html>

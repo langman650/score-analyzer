@@ -5,7 +5,7 @@
       测试号段字面量，非真实用户号码，仅用于自动化验收，不指向任何真人。
 覆盖：未登录拦截 / 注册查重 / 密码复杂度 / 登录 / token / 数据隔离 / 越权改删 /
       改密码 / 找回密码（旧密码失效）/ 验证码限频 / 用途绑定 / 输错 5 次作废 / 用完即焚 /
-      昵称显示 / 照片目录按用户分。
+      昵称显示 / 照片目录按用户分 / 跨学生隔离（多孩子档案：跨学生不串数据）。
 """
 import io
 import json
@@ -249,6 +249,46 @@ def main():
     st, d = req("GET", "/api/curve?subject=" + urllib.parse.quote("数学"), token=token_a)
     check("曲线数据带昵称（用于标题显示）", d.get("nickname") == "小明同学", str(d))
 
+    # ---------- 4b. 跨学生隔离（多孩子） ----------
+    print("\n[4b] 跨学生隔离")
+    # A 的学生档案：默认档案（已有数据）+ 新建「二宝」
+    st, d = req("GET", "/api/students", token=token_a)
+    check("A 有默认学生档案", st == 200 and len(d.get("students", [])) >= 1, str(d))
+    sid_a1 = d["students"][0]["id"]
+
+    st, d = req("POST", "/api/students", {"name": "二宝"}, token=token_a)
+    check("A 新建学生「二宝」成功", st == 200 and d.get("student_id"), str(d))
+    sid_a2 = d["student_id"]
+
+    # 二宝看不到大宝（默认档案）的数据
+    st, d = req("GET", "/api/exams?student_id=" + str(sid_a2), token=token_a)
+    check("二宝看不到大宝的考试", d.get("exams") == [], str(d))
+
+    st, d = req("GET", "/api/mistakes?student_id=" + str(sid_a2), token=token_a)
+    check("二宝看不到大宝的错题", d.get("mistakes") == [], str(d))
+
+    # 大宝的数据仍完好（用 student_id 精确取）
+    st, d = req("GET", "/api/mistakes?status=confirmed&student_id=" + str(sid_a1), token=token_a)
+    check("大宝的数据未受影响", len(d.get("mistakes", [])) == 1, str(d))
+
+    # 越权：B 访问 A 的学生档案
+    st, d = req("GET", "/api/exams?student_id=" + str(sid_a1), token=token_b)
+    check("B 访问 A 的学生考试被拒（403）", st == 403, str(d))
+
+    st, d = req("GET", "/api/curve?subject=" + urllib.parse.quote("数学") +
+                "&student_id=" + str(sid_a1), token=token_b)
+    check("B 访问 A 的学生曲线被拒（403）", st == 403, str(d))
+
+    # 越权：A 访问不存在的学生
+    st, d = req("GET", "/api/exams?student_id=999999", token=token_a)
+    check("A 访问不存在的学生被拒（403）", st == 403, str(d))
+
+    # 跨学生写操作被拒：A 用「二宝」身份改大宝的错题
+    st, d = req("POST", "/api/mistakes/update",
+                {"id": mid_a, "student_id": sid_a2,
+                 "fields": {"knowledge_point": "被二宝篡改"}}, token=token_a)
+    check("二宝改大宝的错题被拒（403）", st == 403, str(d))
+
     # ---------- 5. 验证码规则 ----------
     print("\n[5] 验证码规则")
     phone_c = "13800000003"
@@ -306,9 +346,14 @@ def main():
                  "new_password": "Reset1234"})
     check("错误验证码重置被拒", st == 400, str(d))
 
+    # 密码不合规场景会「先验码再校验密码」——正确码被烧掉，所以单独发一个新码来测，
+    # 不能复用 reset_code，否则后面的「正确重置」会因码已烧而失效。
+    age_out_sms(phone_a, minutes=2)
+    st, d = req("POST", "/api/auth/send-code", {"phone": phone_a, "purpose": "reset"})
+    weak_code = d.get("dev_code", "")
     st, d = req("POST", "/api/auth/reset",
-                {"phone": phone_a, "code": reset_code, "new_password": "weak"})
-    check("重置时新密码不合规被拒", st == 400, str(d))
+                {"phone": phone_a, "code": weak_code, "new_password": "weak"})
+    check("重置时新密码不合规被拒（正确码被烧）", st == 400, str(d))
 
     st, d = req("POST", "/api/auth/reset",
                 {"phone": phone_a, "code": reset_code, "new_password": "Reset1234"})
