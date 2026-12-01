@@ -144,6 +144,9 @@ function enterApp() {
   const sec = $('tab-' + active.dataset.tab);
   if (sec) sec.classList.remove('hidden');
   $('curve-empty').classList.add('hidden');
+  // 移动端底部导航：登录后显示
+  const mn = $('mobile-nav');
+  if (mn) mn.classList.remove('hidden');
 }
 
 // 退出/未登录首页：不弹登录框，只留一个空白的成绩曲线页 + 登录入口
@@ -167,6 +170,9 @@ function showGuest(msg) {
   });
   document.querySelectorAll('main section').forEach(s => s.classList.add('hidden'));
   $('tab-curve').classList.remove('hidden');
+  // 未登录时隐藏移动端底部导航
+  const mn0 = $('mobile-nav');
+  if (mn0) mn0.classList.add('hidden');
   // 清掉上一段会话残留在 DOM 里的数据，避免下次登录前短暂看到别人的成绩
   ['exam-list', 'curve-alerts', 'weak-list'].forEach(id => {
     const el = $(id);
@@ -333,7 +339,7 @@ $('btn-logout').addEventListener('click', async () => {
   closeUserMenu();
   try { await postJSON('/api/auth/logout', {}); } catch (_) { /* token 可能已过期 */ }
   localStorage.removeItem(TOKEN_KEY);
-  document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === 'curve'));
+  document.querySelectorAll('.tabs button, .mobile-nav button').forEach(b => b.classList.toggle('active', b.dataset.tab === 'curve'));
   // 退出就回首页，不再甩一个登录框逼人重登；想再登录自己点右上角
   showGuest('已退出登录。需要继续查看时，点上面的「登录 / 注册」就好。');
 });
@@ -380,19 +386,25 @@ $('pw-save').addEventListener('click', async () => {
 });
 
 // ---------------- Tab 切换 ----------------
-document.querySelectorAll('.tabs button').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    if (!ME) return;   // 未登录时只有空白首页，别去请求需要登录的接口
-    document.querySelectorAll('.tabs button').forEach((b) => b.classList.remove('active'));
-    btn.classList.add('active');
-    document.querySelectorAll('main section').forEach((s) => s.classList.add('hidden'));
-    $('tab-' + btn.dataset.tab).classList.remove('hidden');
-    if (btn.dataset.tab === 'curve') { loadSubjects(); loadExamList(); }
-    if (btn.dataset.tab === 'weak') loadWeak();
-    if (btn.dataset.tab === 'mistake') loadMistakeList();
-    if (btn.dataset.tab === 'review') loadReview();
-    if (btn.dataset.tab === 'admin') { loadAdminUsers(); loadAdminSuggests(); }
+// 统一的 tab 切换：顶部 .tabs 与移动端底部 .mobile-nav 共享同一份状态与行为
+function switchTab(tab) {
+  if (!ME) return;   // 未登录时只有空白首页，别去请求需要登录的接口
+  // 同步顶部 + 底部两处导航的 active 态
+  document.querySelectorAll('.tabs button, .mobile-nav button').forEach((b) => {
+    b.classList.toggle('active', b.dataset.tab === tab);
   });
+  document.querySelectorAll('main section').forEach((s) => s.classList.add('hidden'));
+  const sec = $('tab-' + tab);
+  if (sec) sec.classList.remove('hidden');
+  if (tab === 'curve') { loadSubjects(); loadExamList(); }
+  if (tab === 'weak') loadWeak();
+  if (tab === 'mistake') loadMistakeList();
+  if (tab === 'review') loadReview();
+  if (tab === 'admin') { loadAdminUsers(); loadAdminSuggests(); }
+}
+
+document.querySelectorAll('.tabs button, .mobile-nav button').forEach((btn) => {
+  btn.addEventListener('click', () => switchTab(btn.dataset.tab));
 });
 
 // ---------------- 图片上传（多图 + 删除，最多 5 张） ----------------
@@ -1961,7 +1973,7 @@ window.switchStudent = async function() {
   loadMistakeList();
   loadWeak();
   // 当前可见的 tab 重新渲染
-  const active = document.querySelector('.tabs button.active');
+  const active = document.querySelector('.tabs button.active, .mobile-nav button.active');
   if (active && active.dataset.tab === 'review') loadReview();
 };
 
