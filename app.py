@@ -16,6 +16,8 @@
   业务（全部要求登录，按 user_id + student_id 隔离）：
     GET  /api/students          学生档案列表（首次触发惰性迁移建默认档案）
     POST /api/students          新建学生档案
+    POST /api/students/rename   学生档案改名
+    POST /api/students/delete   删除学生档案（含名下数据，至少保留一个）
     POST /api/extract/scores     上传成绩表照片 -> 提取(不落库，原图存 uploads/<user_id>/tmp/)
     POST /api/extract/mistakes   上传试卷照片   -> 提取错题(不落库)
     POST /api/exams              新建考试 + 写入成绩(用户确认后)
@@ -134,6 +136,45 @@ def create_student(payload: dict, request: Request):
     if sid is None:
         _err(409, "已存在同名的学生档案")
     return {"ok": True, "student_id": sid}
+
+
+@app.post("/api/students/rename")
+def rename_student(payload: dict, request: Request):
+    """给学生档案改名（默认「我的孩子」可改成「大宝」等）。同名冲突返回 409。"""
+    user = _bearer(request)
+    sid = payload.get("id")
+    name = (payload.get("name") or "").strip()
+    if sid is None:
+        _err(400, "缺 id")
+    if not name:
+        _err(400, "学生名字不能为空")
+    if len(name) > 20:
+        _err(400, "学生名字最长 20 个字符")
+    if not db.get_student(user["id"], int(sid)):
+        _err(403, "该学生档案不存在或不是你的")
+    if not db.rename_student(user["id"], int(sid), name):
+        _err(409, "已存在同名的学生档案")
+    return {"ok": True}
+
+
+@app.post("/api/students/delete")
+def delete_student(payload: dict, request: Request):
+    """删除学生档案及其名下全部数据（考试/成绩/错题/复习计划）。
+
+    危险操作：删除不可恢复。前端必须二次确认；后端兜底校验归属，
+    且该用户至少保留一个学生档案（删最后一个会被拒）。"""
+    user = _bearer(request)
+    sid = payload.get("id")
+    if sid is None:
+        _err(400, "缺 id")
+    if not db.get_student(user["id"], int(sid)):
+        _err(403, "该学生档案不存在或不是你的")
+    res = db.delete_student(user["id"], int(sid))
+    if res is None:
+        _err(403, "该学生档案不存在或不是你的")
+    if "error" in res:
+        _err(400, res["error"])
+    return {"ok": True, "deleted": res}
 
 
 @app.get("/api/meta")
@@ -1165,9 +1206,21 @@ def get_settings(request: Request):
 def set_settings(payload: dict, request: Request):
     user = _bearer(request)
     if "red_line_score_rate" in payload:
-        db.set_setting(user["id"], "red_line_score_rate", float(payload["red_line_score_rate"]))
+        try:
+            rate = float(payload["red_line_score_rate"])
+        except (TypeError, ValueError):
+            _err(400, "警戒线得分率必须是数字（0~100）")
+        if not (0 <= rate <= 100):
+            _err(400, f"警戒线得分率必须在 0~100 之间（当前 {rate:g}）")
+        db.set_setting(user["id"], "red_line_score_rate", rate)
     if "red_line_rank" in payload:
-        db.set_setting(user["id"], "red_line_rank", int(payload["red_line_rank"]))
+        try:
+            rank = int(payload["red_line_rank"])
+        except (TypeError, ValueError):
+            _err(400, "警戒线名次必须是整数（≥1）")
+        if rank < 1:
+            _err(400, f"警戒线名次必须 ≥1（当前 {rank}）")
+        db.set_setting(user["id"], "red_line_rank", rank)
     return db.get_settings(user["id"])
 
 

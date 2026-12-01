@@ -1995,6 +1995,38 @@ window.addStudent = async function() {
   } catch (e) { alert(e.message); }
 };
 
+// 给学生改名（默认「我的孩子」可改成「大宝」等）
+window.renameStudent = async function() {
+  if (!CUR_STUDENT_ID) return;
+  const cur = _students.find(s => s.id === CUR_STUDENT_ID);
+  const name = (prompt('给「' + (cur ? cur.name : '') + '」改个名字：', cur ? cur.name : '') || '').trim();
+  if (!name || name === cur.name) return;
+  try {
+    await postJSON('/api/students/rename', { id: CUR_STUDENT_ID, name });
+    await loadStudents();
+  } catch (e) { alert(e.message); }
+};
+
+// 删除学生（危险：连同其名下考试/成绩/错题一起删，需二次确认）
+window.deleteStudent = async function() {
+  if (!CUR_STUDENT_ID) return;
+  const cur = _students.find(s => s.id === CUR_STUDENT_ID);
+  const name = cur ? cur.name : '这个孩子';
+  if (!confirm(`确定删除「${name}」吗？\n\n这会同时删除 TA 名下的全部考试、成绩和错题，且不可恢复。`)) return;
+  try {
+    await postJSON('/api/students/delete', { id: CUR_STUDENT_ID });
+    // 删除后重新加载学生列表，自动切到剩余的第一个
+    CUR_STUDENT_ID = null;
+    localStorage.removeItem('score_student_id');
+    await loadStudents();
+    // 重拉当前 tab 数据
+    loadSubjects(); loadExamList(); loadExamOptions().catch(() => {});
+    loadMistakeList(); loadWeak();
+    const active = document.querySelector('.tabs button.active, .mobile-nav button.active');
+    if (active && active.dataset.tab === 'review') loadReview();
+  } catch (e) { alert(e.message); }
+};
+
 function esc(s) {
   return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;')
     .replace(/>/g, '&gt;').replace(/"/g, '&quot;');

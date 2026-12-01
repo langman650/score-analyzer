@@ -260,6 +260,12 @@ body.guest #card-upload,body.guest #card-exams{display:none;}
 .weak-q-item .qi-text{font-size:14px;line-height:1.6;color:var(--text);
   white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere;}
 .weak-q-item .qi-btn{flex:none;align-self:center;}
+/* ---- 底部固定导航（快捷切换 tab，替代顶部横滑的不便） ----
+   默认（桌面端）隐藏；移动端媒体查询里 .mobile-nav{display:flex} 覆盖显示。
+   注意：这条默认规则必须写在 @media 块之前，否则 CSS 同特异性下后写的
+   display:none 会覆盖移动端的 display:flex，导致手机上看不到底部导航。 */
+.mobile-nav{display:none;}
+
 /* ================= 移动端 H5 适配 =================
    手机浏览器 / 微信内置浏览器，触屏优先。桌面端（>720px）完全不受影响。 */
 @media (max-width:720px){
@@ -352,11 +358,8 @@ body.guest #card-upload,body.guest #card-exams{display:none;}
     flex-direction:column;align-items:center;gap:2px;
   }
   .mobile-nav button .mn-ico{font-size:20px;line-height:1;}
-    .mobile-nav button.active{color:var(--primary);font-weight:600;}
+  .mobile-nav button.active{color:var(--primary);font-weight:600;}
 }
-
-/* 桌面端不显示底部导航（默认隐藏，移动端媒体查询里 .mobile-nav{display:flex} 覆盖） */
-.mobile-nav{display:none;}
 
 /* ---- 错题重练：今日清单，先自测再看答案，做对/做错推进度 ---- */
 .rv-card{border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin-bottom:12px;
@@ -437,6 +440,8 @@ body.guest #card-upload,body.guest #card-exams{display:none;}
   <div class="student-switcher hidden" id="student-switcher">
     <label class="student-label" for="student-select">孩子</label>
     <select id="student-select" onchange="switchStudent()"></select>
+    <button class="ghost" type="button" id="btn-rename-student" onclick="renameStudent()" title="给当前孩子改名">改名</button>
+    <button class="ghost" type="button" id="btn-del-student" onclick="deleteStudent()" title="删除当前孩子（含其全部数据）">删除</button>
     <button class="ghost" type="button" id="btn-add-student" onclick="addStudent()" title="新增一个孩子">＋ 加孩子</button>
   </div>
   <!-- 已登录：头像 + 下拉菜单（昵称/手机号、改昵称、改密码、退出登录） -->
@@ -763,6 +768,6 @@ body.guest #card-upload,body.guest #card-exams{display:none;}
 <!-- 报告导出（PDF）：屏幕隐藏，打印时填充内容 -->
 <div id="report-pdf"></div>
 
-<script src="/static/app.js?v=20261201d"></script>
+<script src="/static/app.js?v=20261201e"></script>
 </body>
 </html>

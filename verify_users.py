@@ -309,6 +309,20 @@ def main():
           and sc1 == [90.0] and sc2 == [60.0],
           f"merged={merged} sc1={sc1} sc2={sc2}")
 
+    # 学生档案改名 / 删除
+    _uid_b = auth.user_from_token(token_b)["id"]
+    # 改名：默认「我的孩子」能改成「大宝」；重名、空名、越权都拒绝
+    check("学生改名成功", db.rename_student(_uid_a, sid_a1, "大宝") is True, "")
+    check("学生改名后名称生效", db.get_student(_uid_a, sid_a1)["name"] == "大宝", "")
+    check("学生改名重名被拒", db.rename_student(_uid_a, sid_a1, "二宝") is False, "")
+    check("学生改名空名被拒", db.rename_student(_uid_a, sid_a1, "") is False, "")
+    check("越权改名被拒", db.rename_student(_uid_b, sid_a1, "篡改") is False, "")
+    # 删除：删最后一个被拒（账号至少要留一个孩子）；越权删除被拒
+    res_del_last = db.delete_student(_uid_a, sid_a1)  # 此时 A 还有 sid_a2（二宝），不是最后一个
+    check("删除学生返回统计", res_del_last is not None and "error" not in res_del_last,
+          str(res_del_last))
+    check("越权删除学生被拒", db.delete_student(_uid_b, sid_a2) is None, "")
+
     # ---------- 5. 验证码规则 ----------
     print("\n[5] 验证码规则")
     phone_c = "13800000003"

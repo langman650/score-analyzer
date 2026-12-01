@@ -819,6 +819,61 @@ def add_student(user_id: int, name: str) -> int | None:
             return None
 
 
+def rename_student(user_id: int, student_id: int, new_name: str) -> bool:
+    """给学生档案改名。校验归属 + 新名非空 + 不与同用户其他学生重名。
+    返回是否成功（False = 不存在/不是本人的/新名非法/重名）。"""
+    new_name = (new_name or "").strip()
+    if not new_name:
+        return False
+    with _db() as c:
+        row = c.execute("SELECT * FROM students WHERE id=? AND user_id=?",
+                        (student_id, user_id)).fetchone()
+        if not row:
+            return False
+        # 查重：排除自己，同名（含大小写不敏感）已存在则拒绝
+        dup = c.execute(
+            "SELECT id FROM students WHERE user_id=? AND name=? AND id!=?",
+            (user_id, new_name, student_id)).fetchone()
+        if dup:
+            return False
+        c.execute("UPDATE students SET name=? WHERE id=? AND user_id=?",
+                  (new_name, student_id, user_id))
+        return True
+
+
+def delete_student(user_id: int, student_id: int) -> dict | None:
+    """删除学生档案及其名下全部数据（考试/成绩/错题/复习计划）。
+
+    安全约束：
+      - 校验归属，不是本人的档案返回 None；
+      - 该用户至少保留一个学生档案——删最后一个会被拒（返回 {"error": ...}）。
+    学生名下的 exams 靠外键级联清掉 scores/mistakes（review_plan 再由 mistakes 级联），
+    这里只需删 exams 记录即可；但 student_id 列本身无外键，级联依赖 exams.id 的外键，
+    因此顺序是：删 review_plan（按 student_id）→ 删 mistakes（按 student_id）→ 删
+    scores（按 student_id）→ 删 exams（按 student_id）→ 删 students 记录。
+    返回被删数据的统计，供日志与接口告知。"""
+    with _db() as c:
+        row = c.execute("SELECT * FROM students WHERE id=? AND user_id=?",
+                        (student_id, user_id)).fetchone()
+        if not row:
+            return None
+        cnt = c.execute("SELECT COUNT(*) FROM students WHERE user_id=?",
+                        (user_id,)).fetchone()[0]
+        if cnt <= 1:
+            return {"error": "至少保留一个学生档案，不能删除最后一个"}
+        stats = {}
+        # 注意：外键 ON DELETE CASCADE 已开启，但 student_id 无外键，故逐表按 student_id 删，
+        # 同时删 exams 时会触发 scores/mistakes/review_plan 的 exam_id 外键级联——这里显式
+        # 按 student_id 删一遍更稳妥，不依赖隐式级联。
+        for table in ("review_plan", "mistakes", "scores", "exams"):
+            cur = c.execute(f"DELETE FROM {table} WHERE user_id=? AND student_id=?",
+                            (user_id, student_id))
+            stats[table] = cur.rowcount
+        c.execute("DELETE FROM students WHERE id=? AND user_id=?", (student_id, user_id))
+        stats["name"] = row["name"]
+        return stats
+
+
 def ensure_default_student(user_id: int) -> dict:
     """惰性迁移：确保该用户至少有一个学生档案；没有就建一个默认的「我的孩子」，
     并把 student_id=0 的历史数据（考试/成绩/错题/复习计划）全部归到该默认档案。
