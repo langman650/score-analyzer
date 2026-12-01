@@ -601,7 +601,7 @@ body.guest #card-upload,body.guest #card-exams{display:none;}
         <span class="hint">拍成绩/排名表，自动识别考试名、科目、分数、满分、名次（最多 5 张）</span>
         <div class="preview-list" id="score-previews"></div>
       </div>
-      <input type="file" id="score-file" accept="image/*" capture="environment" multiple class="hidden">
+      <input type="file" id="score-file" accept="image/*" multiple class="hidden">
       <div id="score-extract-result" class="hidden">
         <h2>识别结果（确认/修改后入库）</h2>
         <div class="row">
@@ -649,7 +649,7 @@ body.guest #card-upload,body.guest #card-exams{display:none;}
           要拍整页试卷，题目和你在卷面上的作答都要在画面里（只截分数条/表头识别不出错题）</span>
         <div class="preview-list" id="mistake-previews"></div>
       </div>
-      <input type="file" id="mistake-file" accept="image/*" capture="environment" multiple class="hidden">
+      <input type="file" id="mistake-file" accept="image/*" multiple class="hidden">
       <div id="mistake-result-msg" class="drop-status err hidden"></div>
       <div id="mistake-extract-result" class="hidden">
         <h2>提取到的错题（勾选要入库的，逐条核对后入库）</h2>
@@ -763,6 +763,6 @@ body.guest #card-upload,body.guest #card-exams{display:none;}
 <!-- 报告导出（PDF）：屏幕隐藏，打印时填充内容 -->
 <div id="report-pdf"></div>
 
-<script src="/static/app.js?v=20261201c"></script>
+<script src="/static/app.js?v=20261201d"></script>
 </body>
 </html>
