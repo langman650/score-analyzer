@@ -132,6 +132,22 @@ def init_db() -> None:
             value   TEXT NOT NULL,
             PRIMARY KEY (user_id, key)
         );
+
+        -- 错题重练：每道已确认错题一条复习计划（简化艾宾浩斯）
+        -- box = 记忆阶段（0~REVIEW_MAX_BOX），做对 +1、做错归 0；
+        -- due_date = 下次复习日期（YYYY-MM-DD），≤ 今天即到期进入「今日重练」；
+        -- last_review / review_count 记录最近一次复习时间与累计复习次数（统计用）。
+        CREATE TABLE IF NOT EXISTS review_plan (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            mistake_id   INTEGER NOT NULL REFERENCES mistakes(id) ON DELETE CASCADE,
+            box          INTEGER NOT NULL DEFAULT 0,
+            due_date     TEXT NOT NULL,
+            last_review  TEXT,
+            review_count INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(user_id, mistake_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_review_due ON review_plan(user_id, due_date);
         """)
         # 老库迁移：业务表缺 user_id 列就补上（默认 0 = 无主数据）。
         # 必须在建索引之前补列，否则索引引用的 user_id 不存在。
@@ -678,6 +694,63 @@ def weak_points(user_id: int, exam_id: int | None = None,
             f"SELECT knowledge_point, COUNT(*) AS cnt FROM mistakes{where} "
             f"GROUP BY knowledge_point ORDER BY cnt DESC", params)]
     return rows
+
+
+# ================= 错题重练（简化艾宾浩斯） =================
+
+def ensure_review_plans(user_id: int) -> int:
+    """为所有已确认（confirmed）错题补建复习计划（缺哪条补哪条，已存在不动）。
+    新确认的错题、以及功能上线前就存在的 confirmed 错题，都会在打开「今日重练」时
+    被兜底补齐——box=0、due_date=今天（立即进入复习）。返回本次新增的计划数。"""
+    today = datetime.now().strftime("%Y-%m-%d")
+    n = 0
+    with _db() as c:
+        rows = c.execute(
+            "SELECT id FROM mistakes WHERE user_id=? AND status='confirmed'",
+            (user_id,)).fetchall()
+        for r in rows:
+            cur = c.execute(
+                "INSERT INTO review_plan(user_id, mistake_id, box, due_date) VALUES(?,?,0,?) "
+                "ON CONFLICT(user_id, mistake_id) DO NOTHING",
+                (user_id, r["id"], today))
+            n += cur.rowcount
+    return n
+
+
+def list_due_reviews(user_id: int) -> list[dict]:
+    """返回该用户今天到期、待复习的错题（含错题详情，JOIN mistakes）。
+    按 due_date、id 排序，稳定可预期。"""
+    today = datetime.now().strftime("%Y-%m-%d")
+    with _db() as c:
+        rows = [dict(r) for r in c.execute(
+            "SELECT rp.id AS plan_id, rp.box, rp.review_count, rp.due_date, "
+            "       m.* "
+            "FROM review_plan rp JOIN mistakes m ON m.id=rp.mistake_id "
+            "WHERE rp.user_id=? AND rp.due_date<=? AND m.status='confirmed' "
+            "ORDER BY rp.due_date, m.id", (user_id, today))]
+    return rows
+
+
+def answer_review(user_id: int, mistake_id: int, correct: bool) -> dict | None:
+    """记录一次复习结果：做对 box+1、做错归 0；按新 box 定下次复习日期。
+    返回更新后的计划（含新 box / 新 due_date），供前端即时反馈；
+    错题不存在或不是本人返回 None。"""
+    with _db() as c:
+        row = c.execute(
+            "SELECT * FROM review_plan WHERE user_id=? AND mistake_id=?",
+            (user_id, mistake_id)).fetchone()
+        if not row:
+            return None
+        box = row["box"] + 1 if correct else 0
+        if box > config.REVIEW_MAX_BOX:
+            box = config.REVIEW_MAX_BOX
+        interval = config.REVIEW_INTERVALS[box]
+        due = (datetime.now() + timedelta(days=interval)).strftime("%Y-%m-%d")
+        c.execute(
+            "UPDATE review_plan SET box=?, due_date=?, last_review=?, review_count=review_count+1 "
+            "WHERE user_id=? AND mistake_id=?",
+            (box, due, _now(), user_id, mistake_id))
+        return {"box": box, "due_date": due, "interval": interval}
 
 
 # ================= 迁移工具（老数据归属） =================

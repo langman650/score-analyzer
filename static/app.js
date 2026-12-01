@@ -360,6 +360,7 @@ document.querySelectorAll('.tabs button').forEach((btn) => {
     if (btn.dataset.tab === 'curve') { loadSubjects(); loadExamList(); }
     if (btn.dataset.tab === 'weak') loadWeak();
     if (btn.dataset.tab === 'mistake') loadMistakeList();
+    if (btn.dataset.tab === 'review') loadReview();
     if (btn.dataset.tab === 'admin') { loadAdminUsers(); loadAdminSuggests(); }
   });
 });
@@ -1588,6 +1589,94 @@ function closeWeakDetail() {
   $('weak-detail').classList.add('hidden');
 }
 window.closeWeakDetail = closeWeakDetail;
+
+// ---------------- 错题重练（简化艾宾浩斯：做对降频、做错回到每天） ----------------
+
+async function loadReview() {
+  const list = $('review-list');
+  list.innerHTML = '<div class="hint">加载中…</div>';
+  let d;
+  try {
+    d = await api('/api/review/today');
+  } catch (_) { return; /* 401 已处理 */ }
+
+  const items = d.items || [];
+  if (d.nickname) {
+    $('review-title').innerHTML = `${esc(d.nickname)} · 错题重练`;
+  }
+  const done = items.length;
+  if (!done) {
+    $('review-sub').textContent = '今天没有到期的错题，都复习到位了。';
+    list.innerHTML = '<div class="rv-empty">今日没有需要复习的错题。🎉<br>新增的错题会从今天开始进入复习，做对降频、做错回到每天练。</div>';
+    return;
+  }
+  $('review-sub').textContent = '先自己想一想，再点「看答案」核对；做对降频、做错明天继续。';
+  $('review-progress')?.remove();
+  const prog = document.createElement('div');
+  prog.className = 'rv-progress';
+  prog.id = 'review-progress';
+  prog.textContent = `今日共 ${done} 道待复习`;
+  list.innerHTML = '';
+  list.appendChild(prog);
+
+  const cards = items.map((m, i) => {
+    const ans = (m.correct_answer || '') || (m.solution || '') || (m.ai_solution || '');
+    const hasAns = !!ans;
+    return `
+      <div class="rv-card" id="rv-${m.id}">
+        <div class="rv-head">
+          <span class="rv-no">${m.question_no ? '第 ' + esc(m.question_no) + ' 题' : '错题 ' + (i + 1)}</span>
+          ${m.subject ? `<span class="rv-tag">${esc(m.subject)}</span>` : ''}
+          ${m.knowledge_point ? `<span class="rv-tag">${esc(m.knowledge_point)}</span>` : ''}
+          ${m.error_type ? `<span class="rv-tag">错因：${esc(m.error_type)}</span>` : ''}
+        </div>
+        <div class="rv-qtext">${esc(m.question_text || '（题目未记录）')}</div>
+        ${hasAns ? `
+        <div class="rv-answer" id="rv-ans-${m.id}">
+          ${m.correct_answer ? `<div class="rv-ans-label">正确答案</div><div class="rv-ans-val">${esc(m.correct_answer)}</div>` : ''}
+          ${(m.solution || m.ai_solution) ? `<div class="rv-ans-label">解题过程</div><div class="rv-ans-val">${esc(m.solution || m.ai_solution)}</div>` : ''}
+        </div>` : ''}
+        <div class="rv-actions">
+          ${hasAns ? `<button class="ghost" type="button" onclick="rvToggleAnswer(${m.id})">看答案</button>` : ''}
+          <button class="rv-btn-correct" type="button" onclick="rvAnswer(${m.id}, true)">✓ 做对了</button>
+          <button class="rv-btn-wrong" type="button" onclick="rvAnswer(${m.id}, false)">✗ 没做对</button>
+        </div>
+      </div>`;
+  }).join('');
+  list.insertAdjacentHTML('beforeend', cards);
+}
+
+// 展开/收起答案
+window.rvToggleAnswer = function(id) {
+  const el = $('rv-ans-' + id);
+  if (el) el.classList.toggle('show');
+};
+
+// 提交做对/做错
+window.rvAnswer = async function(id, correct) {
+  const card = $('rv-' + id);
+  if (!card) return;
+  try {
+    const r = await postJSON('/api/review/answer', { id: id, correct: correct });
+    // 即时反馈：这张卡片标记完成并移除
+    const label = correct ? '已做对' : '已标记重练';
+    card.style.opacity = '0.4';
+    card.innerHTML = `<div class="rv-actions">
+      <span class="rv-done-hint">${label} · 下次复习：${r.due_date}（间隔 ${r.interval} 天）</span>
+    </div>`;
+    // 更新顶部进度：已完成 / 今日总数
+    const all = document.querySelectorAll('#review-list .rv-card').length;
+    const finished = document.querySelectorAll('#review-list .rv-card[style*="opacity"]').length;
+    const prog = $('review-progress');
+    if (prog) {
+      if (finished >= all) {
+        prog.textContent = '今日复习全部完成 🎉';
+      } else {
+        prog.textContent = `今日共 ${all} 道 · 已完成 ${finished} 道`;
+      }
+    }
+  } catch (e) { alert(e.message); }
+};
 
 // ---------------- 用户管理（仅管理员） ----------------
 async function loadAdminUsers() {

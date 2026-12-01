@@ -24,6 +24,8 @@
     POST /api/mistakes/delete    删除错题
     GET  /api/mistakes           错题列表
     GET  /api/weakpoints         薄弱点统计
+    GET  /api/review/today       今日重练清单（错题按间隔复习）
+    POST /api/review/answer      提交一道题「做对/做错」，更新复习间隔
     GET/POST /api/settings       警戒线阈值（按用户隔离）
 """
 import datetime
@@ -1055,6 +1057,38 @@ def solve_mistake(payload: dict, request: Request):
 def weakpoints(request: Request, subject: str | None = None):
     user = _bearer(request)
     return {"nickname": user["nickname"], "weakpoints": db.weak_points(user["id"], None, subject)}
+
+
+# ---------------------------------------------------------------- 错题重练
+
+@app.get("/api/review/today")
+def review_today(request: Request):
+    """今日重练清单：为该用户所有 confirmed 错题兜底补建复习计划，再返回今天到期的。
+    返回 { nickname, today, total_due, items:[{plan_id, box, review_count, ...错题字段}] }。"""
+    user = _bearer(request)
+    db.ensure_review_plans(user["id"])
+    items = db.list_due_reviews(user["id"])
+    return {
+        "nickname": user["nickname"],
+        "today": datetime.date.today().isoformat(),
+        "total_due": len(items),
+        "items": items,
+    }
+
+
+@app.post("/api/review/answer")
+def review_answer(payload: dict, request: Request):
+    """提交一道题「做对/做错」。correct=true 进下一记忆盒（间隔变长），false 归 0 盒。
+    返回更新后的 box / due_date / interval，前端据此即时反馈「下次什么时候再练」。"""
+    user = _bearer(request)
+    mid = payload.get("id")
+    correct = payload.get("correct")
+    if mid is None or correct is None:
+        _err(400, "缺 id 或 correct")
+    plan = db.answer_review(user["id"], int(mid), bool(correct))
+    if plan is None:
+        _err(403, "该错题不存在或不是你的数据")
+    return {"ok": True, **plan}
 
 
 # ---------------------------------------------------------------- 设置

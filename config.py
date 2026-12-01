@@ -105,6 +105,12 @@ def vision_ready() -> tuple[bool, str]:
     return False, f"未知的视觉后端：{VISION_BACKEND}"
 
 
+# ---- 错题重练：简化艾宾浩斯复习间隔（天）----
+# 每道错题一个「记忆盒」box，做对进下一盒、做错退回 0 盒。
+# REVIEW_INTERVALS[box] = 下次复习要等多少天；box 越靠后间隔越长（间隔加倍，7 天后 +3/4 天封顶）。
+REVIEW_INTERVALS = (1, 2, 4, 7, 15, 30)   # box 0~5 对应的复习间隔（天）
+REVIEW_MAX_BOX = len(REVIEW_INTERVALS) - 1  # 最高盒 = 掌握（间隔 30 天）
+
 # ---- 警戒线阈值（可在此调整，也会持久化到 DB 供页面改）----
 RED_LINE_SCORE_RATE = 50.0              # 得分率 < 50% 触发红色警戒线（%）
 RED_LINE_RANK = 50                      # 名次跌出前 N 名触发红色警戒线（名次越大越差）
