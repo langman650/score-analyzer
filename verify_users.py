@@ -289,6 +289,26 @@ def main():
                  "fields": {"knowledge_point": "被二宝篡改"}}, token=token_a)
     check("二宝改大宝的错题被拒（403）", st == 403, str(d))
 
+    # 后台自愈（merge_duplicate_exams）不能跨学生合并同名同日考试
+    # 严重 BUG 回归：早期实现漏了 student_id，二宝同名考试会被误删、大宝成绩被冲掉
+    _uid_a = auth.user_from_token(token_a)["id"]
+    e_a1 = db.add_exam(_uid_a, sid_a1, "期中考试", "2026-11-05")
+    e_a2 = db.add_exam(_uid_a, sid_a2, "期中考试", "2026-11-05")
+    db.upsert_scores(_uid_a, sid_a1, e_a1,
+                     [{"subject": "语文", "score": 90, "full_score": 100,
+                       "rank": None, "rank_total": None}])
+    db.upsert_scores(_uid_a, sid_a2, e_a2,
+                     [{"subject": "语文", "score": 60, "full_score": 100,
+                       "rank": None, "rank_total": None}])
+    merged = db.merge_duplicate_exams()
+    sc1 = [r["score"] for r in db.list_scores(_uid_a, sid_a1, e_a1)]
+    sc2 = [r["score"] for r in db.list_scores(_uid_a, sid_a2, e_a2)]
+    check("后台自愈不跨学生合并同名同日考试",
+          len(merged) == 0 and db.get_exam(_uid_a, sid_a1, e_a1) is not None
+          and db.get_exam(_uid_a, sid_a2, e_a2) is not None
+          and sc1 == [90.0] and sc2 == [60.0],
+          f"merged={merged} sc1={sc1} sc2={sc2}")
+
     # ---------- 5. 验证码规则 ----------
     print("\n[5] 验证码规则")
     phone_c = "13800000003"

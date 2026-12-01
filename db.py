@@ -503,7 +503,7 @@ def delete_exam(user_id: int, student_id: int, exam_id: int) -> bool:
 def merge_duplicate_exams(user_id: int | None = None) -> list[dict]:
     """把同名同日期的重复考试合并成一条（F6 收尾：同一次考试不该拆成两张卡片）。
 
-    判定「同一场考试」的口径与入库去重完全一致——同一用户 + 考试名 + 考试日期。
+    判定「同一场考试」的口径与入库去重完全一致——同一用户 + 学生 + 考试名 + 考试日期。
     修复前的重复入库留下了脏数据：一场考试两条 exams 记录，页面上并排两张卡片、
     曲线上同一天重复打点、错题也翻倍。
 
@@ -514,14 +514,18 @@ def merge_duplicate_exams(user_id: int | None = None) -> list[dict]:
       - 错题整体迁移到保留条，再按「科目+题号+题干」去掉完全重复的题；
       - 最后删除多余的 exams 记录（此时成绩与错题都已迁走）。
     user_id 传 None 表示处理全库（启动自愈用）。返回被合并的组，供日志与接口告知。
+
+    重要：分组必须含 student_id——两个孩子在同一天有同名考试（如都叫「期中考试」）
+    是完全正常的，绝不能跨学生合并，否则会误删一个孩子的考试、冲掉另一个孩子的成绩。
     """
     sql_where = "" if user_id is None else "WHERE user_id=?"
     params: tuple = () if user_id is None else (user_id,)
     groups: list[dict] = []
     with _db() as c:
         rows = c.execute(
-            f"SELECT user_id, name, exam_date, GROUP_CONCAT(id) AS ids FROM exams {sql_where} "
-            "GROUP BY user_id, name, exam_date HAVING COUNT(*) > 1", params).fetchall()
+            f"SELECT user_id, student_id, name, exam_date, GROUP_CONCAT(id) AS ids "
+            f"FROM exams {sql_where} "
+            "GROUP BY user_id, student_id, name, exam_date HAVING COUNT(*) > 1", params).fetchall()
         for g in rows:
             ids = sorted(int(x) for x in g["ids"].split(","))
             keep, dups = ids[0], ids[1:]
@@ -552,8 +556,9 @@ def merge_duplicate_exams(user_id: int | None = None) -> list[dict]:
                 "  SELECT MAX(id) FROM mistakes WHERE exam_id=? "
                 "  GROUP BY subject, COALESCE(question_no,''), COALESCE(question_text,'')"
                 ")", (keep, keep))
-            groups.append({"user_id": g["user_id"], "name": g["name"],
-                           "exam_date": g["exam_date"], "kept": keep, "removed": dups})
+            groups.append({"user_id": g["user_id"], "student_id": g["student_id"],
+                           "name": g["name"], "exam_date": g["exam_date"],
+                           "kept": keep, "removed": dups})
     return groups
 
 
