@@ -39,6 +39,7 @@ import shutil
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 
 import auth
 import db
@@ -48,7 +49,16 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-app = FastAPI(title="成绩分析工具")
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    """启动时把生效配置打到日志：改了 .env 有没有生效、模型名是不是还在用内置默认，一眼可见。
+    不抛异常、不阻塞启动——配错了也要让服务起来，用户看到的是接口层的明确报错。"""
+    config.print_effective()
+    yield
+
+
+app = FastAPI(title="成绩分析工具", lifespan=_lifespan)
 
 db.init_db()
 
@@ -502,6 +512,21 @@ def _save_upload(user_id: int, file: UploadFile) -> str:
     return str(dest)
 
 
+def _resolve_thumb(user_id: int, rel: str) -> str | None:
+    """把缩略图相对路径（thumb/xxx.jpg）解析为当前用户 uploads 目录下的绝对路径。
+
+    带防穿越校验：只允许 thumb/ 前缀、resolve 后必须落在该用户 uploads 目录内、
+    且文件存在。返回绝对路径或 None（非法/不存在）。
+    """
+    if not rel or not rel.startswith("thumb/"):
+        return None
+    base = (config.UPLOAD_DIR / str(user_id)).resolve()
+    p = (config.UPLOAD_DIR / str(user_id) / rel).resolve()
+    if not str(p).startswith(str(base)) or not p.is_file():
+        return None
+    return str(p)
+
+
 # 缩略图压缩参数：长边上限 + JPEG 质量。单张原图 3~4MB，压到长边 1080 后约 150~400KB。
 THUMB_MAX_SIDE = 1080
 THUMB_QUALITY = 82
@@ -612,6 +637,187 @@ def extract_mistakes(request: Request, files: list[UploadFile] = File(...)):
     if len(files) > 5:
         _err(400, "一次最多上传 5 张图片")
     return JSONResponse(_extract_multi(user["id"], files, "mistakes"))
+
+
+# ---------------------------------------------------------------- 试卷/答题卡分离（V1.2）
+
+@app.post("/api/extract/paper")
+def extract_paper(request: Request, file: UploadFile = File(...)):
+    """上传试卷：解析题目 + 检测试卷上是否有手写作答。
+
+    单张试卷（MVP）。返回题目列表 questions[] 与手写检测结果 has_handwriting。
+    试卷上的手写作答仅作为「无答题卡时的兜底来源」，答题卡才是作答主来源。
+
+    payload/响应：
+      { ok, questions:[{question_no,question_text,student_answer,knowledge_point,bbox}],
+        has_handwriting, handwriting_reason }
+    手写检测失败时不阻断（has_handwriting=None 表示无法确定，交由前端提示上传答题卡）。
+    """
+    import extractor
+    user = _bearer(request)
+    _vision_gate()
+    path = _save_upload(user["id"], file)
+    try:
+        r = extractor.extract_questions(path)
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": _friendly_vision_error(e)})
+    if not r.get("ok"):
+        # 失败也要删原图（失败原因已写日志），试卷原图不保留
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        return JSONResponse({"ok": False, "error": r.get("error", "试卷识别失败")})
+
+    # 手写检测：独立调用，失败降级为「无法确定」不阻断主流程
+    has_hw = None
+    hw_reason = ""
+    try:
+        hw = extractor.detect_handwriting(path)
+        if hw.get("ok"):
+            has_hw = hw.get("has_handwriting")
+            hw_reason = hw.get("reason", "")
+    except Exception as e:
+        print(f"[手写检测] 失败（降级为不确定）: {e}", flush=True)
+
+    # 试卷原图：识别成功压缩成缩略图留存（供后续同卷校验/展示），删原图
+    thumb = _make_thumbnail(user["id"], path)
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+    # 兜底来源：试卷上检测到手写作答时，直接用它判对错给出错题结果，
+    # 让「只传试卷」的用户也能走完流程（页面会提示建议上传答题卡更准）。
+    fallback_mistakes = []
+    if has_hw is True:
+        try:
+            fallback_mistakes = extractor.judge_questions(r.get("questions", []))
+        except Exception as e:
+            print(f"[试卷兜底判错] 失败: {e}", flush=True)
+
+    return JSONResponse({
+        "ok": True,
+        "questions": r.get("questions", []),
+        "has_handwriting": has_hw,
+        "handwriting_reason": hw_reason,
+        "paper_thumb": thumb or "",
+        "fallback_mistakes": fallback_mistakes,
+        "raw": r.get("raw", ""),
+    })
+
+
+@app.post("/api/extract/answer-sheet")
+def extract_answer_sheet(request: Request, file: UploadFile = File(...),
+                         questions: str = Form(""), paper_thumb: str = Form("")):
+    """上传答题卡：检测有效作答 → 同卷校验 → 题目答案匹配。
+
+    questions 是前端回传的试卷题目列表（JSON 字符串，前端在试卷上传后暂存，
+    答题卡上传时原样带回，无需服务端会话状态）。
+    paper_thumb 是试卷缩略图相对路径（试卷上传时返回），用于同卷校验比对。
+    返回匹配结果 matches[]（含每题学生作答与匹配置信度），置信度 < 70 的题
+    由前端标记为「需人工确认」。答题卡作答作为学生作答主来源。
+    """
+    import extractor
+    import json as _json
+    user = _bearer(request)
+    _vision_gate()
+    # 解析前端回传的试卷题目列表
+    try:
+        qlist = _json.loads(questions) if questions else []
+    except _json.JSONDecodeError:
+        _err(400, "试卷题目数据格式错误，请重新上传试卷")
+    if not isinstance(qlist, list) or not qlist:
+        _err(400, "缺少试卷题目，请先上传试卷再上传答题卡")
+
+    path = _save_upload(user["id"], file)
+    try:
+        # 1) 检测答题卡是否有有效手写作答
+        hw = extractor.detect_handwriting(path)
+        if hw.get("ok") and not hw.get("has_handwriting"):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            return JSONResponse({
+                "ok": False,
+                "error": "这张答题卡上没有检测到有效手写作答，请重新上传包含作答的答题卡",
+                "no_handwriting": True,
+            })
+        # 2) 同卷校验（试卷缩略图 + 答题卡图）。试卷图缺失时跳过，不阻断。
+        same_paper = None
+        if paper_thumb:
+            paper_path = _resolve_thumb(user["id"], paper_thumb)
+            if paper_path:
+                try:
+                    sp = extractor.verify_same_paper(paper_path, path)
+                    if sp.get("ok"):
+                        same_paper = {
+                            "same": sp.get("same"),
+                            "confidence": sp.get("confidence"),
+                            "reason": sp.get("reason", ""),
+                        }
+                        # 明确不匹配：直接终止，提示核对
+                        if same_paper["same"] is False and same_paper["confidence"] >= 70:
+                            try:
+                                os.unlink(path)
+                            except OSError:
+                                pass
+                            return JSONResponse({
+                                "ok": False,
+                                "error": "答题卡与试卷看起来不是同一份，请核对后重新上传",
+                                "not_same_paper": True,
+                            })
+                except Exception as e:
+                    print(f"[同卷校验] 失败（跳过）: {e}", flush=True)
+        # 3) 题目答案匹配（答题卡作答提取）
+        match = extractor.match_questions(qlist, path)
+    except Exception as e:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        return JSONResponse({"ok": False, "error": _friendly_vision_error(e)})
+
+    # 答题卡原图：压缩成缩略图留存（供确认页展示），删原图
+    thumb = _make_thumbnail(user["id"], path)
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+    if not match.get("ok"):
+        return JSONResponse({"ok": False, "error": match.get("error", "匹配失败")})
+
+    matches = match.get("matches", [])
+    low_conf = [m for m in matches if m.get("confidence", 0) < 70]
+    # 4) 判对错：把匹配结果（题目+答题卡作答）交给文本模型判对错，得到错题列表。
+    #    匹配结果里每道题要带回题干/知识点，这里从回传的 qlist 按题号对齐。
+    by_no = {}
+    for q in qlist:
+        by_no[str(q.get("question_no", "")).strip()] = q
+    merged = []
+    for m in matches:
+        q = by_no.get(m.get("question_no"), {})
+        merged.append({
+            "question_no": m.get("question_no", ""),
+            "question_text": q.get("question_text", ""),
+            "student_answer": m.get("student_answer", ""),
+            "knowledge_point": q.get("knowledge_point", ""),
+            "confidence": m.get("confidence"),
+            "matched": m.get("matched", True),
+            "bbox": q.get("bbox"),
+        })
+    mistakes = extractor.judge_questions(merged)
+    return JSONResponse({
+        "ok": True,
+        "matches": matches,
+        "mistakes": mistakes,
+        "low_confidence_count": len(low_conf),
+        "same_paper": same_paper,
+        "sheet_thumb": thumb or "",
+        "raw": match.get("raw", ""),
+    })
 
 
 def _extract_multi(user_id: int, files: list[UploadFile], kind: str) -> dict:

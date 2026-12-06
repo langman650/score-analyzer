@@ -1015,88 +1015,246 @@ $('curve-export').addEventListener('click', async () => {
   }
 });
 
-// ============ 错题整理 ============
+// ============ 错题整理（试卷 + 答题卡分离） ============
 
-bindDrop('mistake-drop', 'mistake-file', 'mistake-previews', async (files) => {
-  const drop = $('mistake-drop');
-  $('mistake-extract-result').classList.add('hidden');
-  try {
-    const d = await runVision(drop, files, '/api/extract/mistakes');
-    if (!d.ok) {
-      clearDropStatus(drop);
-      $('mistake-result-msg').textContent = '识别失败：' + (d.error || '未知错误');
-      $('mistake-result-msg').classList.remove('hidden');
-      showDropStatus(drop, '识别失败：' + (d.error || '未知错误'), 'err', () => doExtractMistakes(drop));
-      return;
-    }
-    await loadExamOptions();
-    _mistakeRows = d.mistakes || [];
-    if (!_mistakeRows.length) {
-      clearDropStatus(drop);
-      $('mistake-result-msg').textContent = '这张照片没识别出错题（可能是全对，或不是试卷）';
-      $('mistake-result-msg').classList.remove('hidden');
-      return;
-    }
-    clearDropStatus(drop);
-    let okMsg = '识别成功，共 ' + _mistakeRows.length + ' 道错题，请核对后入库';
-    if (d._partial_errors && d._partial_errors.length) {
-      okMsg += '（其中 ' + d._partial_errors.length + ' 张未识别出错题）';
-    }
-    showDropStatus(drop, okMsg, 'ok');
-    $('mistake-result-msg').classList.add('hidden');
-    $('mistake-extract-result').classList.remove('hidden');
-    // 必须先让容器可见再量高度：display:none 时 scrollHeight 恒为 0，自适应会把框压成最小高度
-    renderMistakeTable(_mistakeRows);
-    requestAnimationFrame(refitAutosize);
-    $('mistake-extract-result').scrollIntoView({ behavior: 'smooth', block: 'start' });
-  } catch (e) {
-    clearDropStatus(drop);
-    $('mistake-result-msg').textContent = '识别失败：' + e.message;
-    $('mistake-result-msg').classList.remove('hidden');
-    showDropStatus(drop, '识别失败：' + e.message, 'err', () => doExtractMistakes(drop));
-  }
-});
+// 当前试卷识别结果暂存（前端状态机：试卷 -> 答题卡 -> 匹配确认）
+let _paperState = {
+  questions: [],        // 试卷题目列表 [{question_no,question_text,student_answer,knowledge_point,bbox}]
+  hasHandwriting: null, // 试卷上是否有手写作答（null=不确定）
+  paperThumb: '',       // 试卷缩略图相对路径（同卷校验用）
+};
 
-// 失败重试：用当前已选文件重新识别错题
-async function doExtractMistakes(drop) {
-  const files = drop._getFiles();
-  if (!files || !files.length) { clearDropStatus(drop); return; }
-  $('mistake-extract-result').classList.add('hidden');
-  $('mistake-result-msg').classList.add('hidden');
-  showDropStatus(drop, `正在识别 ${files.length} 张照片，已等待 0 秒…`, 'loading');
+// 单图上传（试卷/答题卡），带进度计时。fields 是额外的 FormData 字段（questions/paper_thumb）。
+async function uploadSingle(drop, path, file, fields, timeoutMs) {
+  const fd = new FormData();
+  fd.append('file', file, file.name);
+  Object.keys(fields || {}).forEach(k => fd.append(k, fields[k]));
+  const t0 = Date.now();
+  const timer = setInterval(() => {
+    const sec = Math.round((Date.now() - t0) / 1000);
+    let hint = '';
+    if (sec >= 60) hint = '（图片复杂时需要 1~2 分钟，正在识别，请勿关闭页面）';
+    else if (sec >= 25) hint = '（服务繁忙时会更慢，请耐心等待）';
+    showDropStatus(drop, `正在识别，已等待 ${sec} 秒…${hint}`, 'loading');
+  }, 1000);
   try {
-    const d = await runVision(drop, files, '/api/extract/mistakes');
-    if (!d.ok) {
-      clearDropStatus(drop);
-      $('mistake-result-msg').textContent = '识别失败：' + (d.error || '未知错误');
-      $('mistake-result-msg').classList.remove('hidden');
-      showDropStatus(drop, '识别失败：' + (d.error || '未知错误'), 'err', () => doExtractMistakes(drop));
-      return;
-    }
-    await loadExamOptions();
-    _mistakeRows = d.mistakes || [];
-    if (!_mistakeRows.length) {
-      clearDropStatus(drop);
-      $('mistake-result-msg').textContent = '这张照片没识别出错题（可能是全对，或不是试卷）';
-      $('mistake-result-msg').classList.remove('hidden');
-      return;
-    }
-    clearDropStatus(drop);
-    let okMsg = '识别成功，共 ' + _mistakeRows.length + ' 道错题，请核对后入库';
-    if (d._partial_errors && d._partial_errors.length) okMsg += '（其中 ' + d._partial_errors.length + ' 张未识别出错题）';
-    showDropStatus(drop, okMsg, 'ok');
-    $('mistake-result-msg').classList.add('hidden');
-    $('mistake-extract-result').classList.remove('hidden');
-    renderMistakeTable(_mistakeRows);
-    requestAnimationFrame(refitAutosize);
-    $('mistake-extract-result').scrollIntoView({ behavior: 'smooth', block: 'start' });
-  } catch (e) {
-    clearDropStatus(drop);
-    $('mistake-result-msg').textContent = '识别失败：' + e.message;
-    $('mistake-result-msg').classList.remove('hidden');
-    showDropStatus(drop, '识别失败：' + e.message, 'err', () => doExtractMistakes(drop));
+    return await api(path, { method: 'POST', body: fd, timeout: timeoutMs });
+  } finally {
+    clearInterval(timer);
   }
 }
+
+// 匹配置信度/同卷校验提示横幅（试卷兜底与答题卡匹配共用）
+function showMatchWarning(d) {
+  const el = $('match-warning');
+  const parts = [];
+  if (d.low_confidence_count > 0) {
+    parts.push(`有 ${d.low_confidence_count} 道题答案匹配置信度低于 70%，请重点核对「你的答案」是否对应正确`);
+  }
+  if (d.same_paper && d.same_paper.same === false) {
+    parts.push(`同卷校验结果存疑（${d.same_paper.reason || '无法确定是否同一份卷'}），请人工核对试卷与答题卡是否一致`);
+  }
+  if (parts.length) {
+    el.innerHTML = parts.map(p => esc(p)).join('<br>');
+    el.classList.remove('hidden');
+  } else {
+    el.classList.add('hidden');
+  }
+}
+
+// 展示错题确认页（试卷兜底结果与答题卡匹配结果共用）
+async function showMistakeResult(items, meta) {
+  await loadExamOptions();
+  _mistakeRows = items || [];
+  if (!_mistakeRows.length) {
+    $('sheet-result-msg').textContent = '没识别出错题（可能全对，或作答识别不清）';
+    $('sheet-result-msg').classList.remove('hidden');
+    return;
+  }
+  showMatchWarning(meta || {});
+  $('sheet-result-msg').classList.add('hidden');
+  $('mistake-extract-result').classList.remove('hidden');
+  renderMistakeTable(_mistakeRows);
+  requestAnimationFrame(refitAutosize);
+  $('mistake-extract-result').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+// 试卷上传：解析题目 + 手写检测
+function bindPaperDrop() {
+  const drop = $('paper-drop');
+  const fileInput = $('paper-file');
+  let file = null;
+
+  function render() {
+    const previews = $('paper-previews');
+    previews.innerHTML = file
+      ? `<div class="preview-item"><img src="${_objectUrls[file._objKey] || ''}" alt="">
+          <button type="button" class="rm" title="删除这张">×</button></div>`
+      : '';
+    if (file) previews.querySelector('.rm').addEventListener('click', () => { file = null; render(); resetPaper(); });
+  }
+
+  function addFile(f) {
+    if (!f) return;
+    const k = f.name + '_' + Date.now() + '_' + Math.random();
+    _objectUrls[k] = URL.createObjectURL(f);
+    f._objKey = k;
+    file = f;
+    render();
+    if (META && !META.vision_ready) {
+      showDropStatus(drop, META.vision_message || '照片识别暂未启用，请联系管理员', 'err');
+      return;
+    }
+    doUploadPaper();
+  }
+
+  async function doUploadPaper() {
+    if (!file) return;
+    resetPaper();
+    $('paper-result-msg').classList.add('hidden');
+    showDropStatus(drop, '正在识别试卷…', 'loading');
+    try {
+      const d = await uploadSingle(drop, '/api/extract/paper', file, {}, 210000);
+      clearDropStatus(drop);
+      if (!d.ok) {
+        $('paper-result-msg').textContent = '识别失败：' + (d.error || '未知错误');
+        $('paper-result-msg').classList.remove('hidden');
+        showDropStatus(drop, '识别失败：' + (d.error || '未知错误'), 'err', doUploadPaper);
+        return;
+      }
+      _paperState.questions = d.questions || [];
+      _paperState.hasHandwriting = d.has_handwriting;
+      _paperState.paperThumb = d.paper_thumb || '';
+      showPaperResult(d);
+    } catch (e) {
+      clearDropStatus(drop);
+      $('paper-result-msg').textContent = '识别失败：' + e.message;
+      $('paper-result-msg').classList.remove('hidden');
+      showDropStatus(drop, '识别失败：' + e.message, 'err', doUploadPaper);
+    }
+  }
+
+  function showPaperResult(d) {
+    $('paper-result').classList.remove('hidden');
+    const n = _paperState.questions.length;
+    let msg = `已识别试卷题目 ${n} 道`;
+    const fallback = (d && d.fallback_mistakes) || [];
+    if (_paperState.hasHandwriting === true) {
+      msg += '（检测到试卷上有手写作答）';
+      if (fallback.length) {
+        $('paper-summary').innerHTML = msg + `，已用试卷手写作答临时识别出 <b>${fallback.length}</b> 道错题。<span style="color:#c2410c;">当前使用试卷上的手写答案，建议上传答题卡以获得更准确的识别结果。</span>`;
+        // 直接用兜底结果展示确认页
+        showMistakeResult(fallback, { low_confidence_count: 0, same_paper: null });
+        return;
+      }
+      $('paper-summary').innerHTML = msg + '。<span style="color:var(--muted)">建议继续上传答题卡获得更准确的识别结果。</span>';
+    } else if (_paperState.hasHandwriting === false) {
+      msg += '（未检测到试卷手写作答）';
+      $('paper-summary').innerHTML = msg + '。<span style="color:#c2410c;">请在上方上传答题卡。</span>';
+      $('sheet-drop').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } else {
+      $('paper-summary').innerHTML = msg + '。<span style="color:var(--muted)">请在上方上传答题卡。</span>';
+    }
+  }
+
+  drop.addEventListener('click', () => fileInput.click());
+  drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('dragover'); });
+  drop.addEventListener('dragleave', () => drop.classList.remove('dragover'));
+  drop.addEventListener('drop', (e) => {
+    e.preventDefault(); drop.classList.remove('dragover');
+    if (e.dataTransfer.files.length) addFile(e.dataTransfer.files[0]);
+  });
+  fileInput.addEventListener('change', () => {
+    if (fileInput.files.length) { addFile(fileInput.files[0]); fileInput.value = ''; }
+  });
+  drop._getFile = () => file;
+}
+
+function resetPaper() {
+  $('paper-result').classList.add('hidden');
+  $('mistake-extract-result').classList.add('hidden');
+  _paperState = { questions: [], hasHandwriting: null, paperThumb: '' };
+  // 清空答题卡状态
+  const sd = $('sheet-drop');
+  if (sd && sd._clearFiles) sd._clearFiles();
+}
+
+// 答题卡上传：检测有效作答 -> 同卷校验 -> 题目答案匹配 -> 判对错
+function bindSheetDrop() {
+  const drop = $('sheet-drop');
+  const fileInput = $('sheet-file');
+  let file = null;
+
+  function render() {
+    const previews = $('sheet-previews');
+    previews.innerHTML = file
+      ? `<div class="preview-item"><img src="${_objectUrls[file._objKey] || ''}" alt="">
+          <button type="button" class="rm" title="删除这张">×</button></div>`
+      : '';
+    if (file) previews.querySelector('.rm').addEventListener('click', () => { file = null; render(); });
+  }
+
+  function addFile(f) {
+    if (!f) return;
+    const k = f.name + '_' + Date.now() + '_' + Math.random();
+    _objectUrls[k] = URL.createObjectURL(f);
+    f._objKey = k;
+    file = f;
+    render();
+    if (META && !META.vision_ready) {
+      showDropStatus(drop, META.vision_message || '照片识别暂未启用，请联系管理员', 'err');
+      return;
+    }
+    doUploadSheet();
+  }
+
+  async function doUploadSheet() {
+    if (!file) return;
+    if (!_paperState.questions.length) {
+      showDropStatus(drop, '请先在上方上传试卷，识别出题目后再上传答题卡', 'err');
+      file = null;
+      render();
+      return;
+    }
+    $('sheet-result-msg').classList.add('hidden');
+    $('mistake-extract-result').classList.add('hidden');
+    showDropStatus(drop, '正在识别答题卡…', 'loading');
+    try {
+      const d = await uploadSingle(drop, '/api/extract/answer-sheet', file, {
+        questions: JSON.stringify(_paperState.questions),
+        paper_thumb: _paperState.paperThumb || '',
+      }, 240000);
+      clearDropStatus(drop);
+      if (!d.ok) {
+        $('sheet-result-msg').textContent = d.error || '识别失败';
+        $('sheet-result-msg').classList.remove('hidden');
+        showDropStatus(drop, d.error || '识别失败', 'err', doUploadSheet);
+        return;
+      }
+      await showMistakeResult(d.mistakes || [], d);
+    } catch (e) {
+      clearDropStatus(drop);
+      $('sheet-result-msg').textContent = '识别失败：' + e.message;
+      $('sheet-result-msg').classList.remove('hidden');
+      showDropStatus(drop, '识别失败：' + e.message, 'err', doUploadSheet);
+    }
+  }
+
+  drop.addEventListener('click', () => fileInput.click());
+  drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('dragover'); });
+  drop.addEventListener('dragleave', () => drop.classList.remove('dragover'));
+  drop.addEventListener('drop', (e) => {
+    e.preventDefault(); drop.classList.remove('dragover');
+    if (e.dataTransfer.files.length) addFile(e.dataTransfer.files[0]);
+  });
+  fileInput.addEventListener('change', () => {
+    if (fileInput.files.length) { addFile(fileInput.files[0]); fileInput.value = ''; }
+  });
+  drop._clearFiles = () => { file = null; render(); };
+}
+
+bindPaperDrop();
+bindSheetDrop();
 
 let _mistakeRows = [];
 function renderMistakeTable(items) {

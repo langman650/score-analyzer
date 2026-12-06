@@ -1,0 +1,5 @@
+# 钩子与 shell 脚本要在 Linux / git bash 里直接执行：强制 LF。
+# CRLF 会让 `#!/bin/sh` 变成 `#!/bin/sh^M`，报 bad interpreter。
+.githooks/*    text eol=lf
+*.sh           text eol=lf
+.github/**     text eol=lf

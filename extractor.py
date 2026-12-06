@@ -255,6 +255,71 @@ def _call_vision(prompt: str, image_b64: str, mime: str, max_tokens: int = 12000
     raise RuntimeError(f"未知的视觉后端：{config.VISION_BACKEND}")
 
 
+def _call_vision_two_images(prompt: str, img1_b64: str, mime1: str,
+                            img2_b64: str, mime2: str, max_tokens: int = 4096) -> str:
+    """两张图一起发给视觉模型（同卷校验用：试卷图 + 答题卡图）。
+
+    Ollama 的 /api/generate 支持 images 传多张；云端 OpenAI 兼容接口在 content 里
+    放两个 image_url 块。返回模型输出文本，失败抛异常。
+    """
+    if config.VISION_BACKEND == "api":
+        ok, msg = config.vision_ready()
+        if not ok:
+            raise RuntimeError(msg)
+        payload = {
+            "model": config.VISION_API_MODEL,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {
+                        "url": f"data:{mime1};base64,{img1_b64}"}},
+                    {"type": "image_url", "image_url": {
+                        "url": f"data:{mime2};base64,{img2_b64}"}},
+                    {"type": "text", "text": prompt},
+                ],
+            }],
+            "temperature": 0,
+            "max_tokens": max_tokens,
+        }
+        req = urllib.request.Request(
+            f"{config.VISION_API_BASE}/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json",
+                     "Authorization": f"Bearer {config.VISION_API_KEY}"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=config.VISION_TIMEOUT) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "replace")[:300]
+            raise RuntimeError(_friendly_err(RuntimeError(f"HTTP {e.code}：{body}"))) from e
+        except Exception as e:
+            raise RuntimeError(_friendly_err(e)) from e
+        try:
+            return data["choices"][0]["message"]["content"] or ""
+        except (KeyError, IndexError, TypeError) as e:
+            raise RuntimeError(f"视觉 API 响应格式异常：{str(data)[:300]}") from e
+
+    if config.VISION_BACKEND == "ollama":
+        payload = {
+            "model": config.OLLAMA_VISION_MODEL,
+            "prompt": prompt,
+            "images": [img1_b64, img2_b64],
+            "stream": False,
+            "options": {"temperature": 0, "num_predict": max_tokens},
+        }
+        req = urllib.request.Request(
+            f"{config.OLLAMA_URL}/api/generate",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=config.VISION_TIMEOUT) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return data.get("response", "")
+
+    raise RuntimeError(f"未知的视觉后端：{config.VISION_BACKEND}")
+
+
 # ---------------------------------------------------------------- 文本模型（V2 解题）
 
 SOLVE_PROMPT_TMPL = """你是一位耐心的辅导老师。下面是学生的一道错题，请给出【正确答案】和【解题过程】。
@@ -280,6 +345,197 @@ SOLVE_PROMPT_TMPL = """你是一位耐心的辅导老师。下面是学生的一
 - 如果题目本身信息不全、或你无法确定正确答案，明确写「题目信息不足，无法确定」而不要瞎编。
 - 解题过程要讲清楚「为什么」，便于学生真正理解、避免下次再错。
 - 语言用简体中文，数学符号用常规写法即可。"""
+
+
+# ---------------------------------------------------------------- 试卷/答题卡分离能力
+
+HANDWRITING_PROMPT = """你是试卷/答题卡内容检测助手。请判断这张图片中是否存在学生【手写的作答内容】。
+
+手写作答包括：手写的答案、填涂的选项、演算步骤、公式、解题过程、涂改痕迹、以及在题目
+旁边或答题区域内的任何笔迹。打印体的题目、题号、印刷的文字不算手写。
+
+只输出一个 JSON 对象，不要任何解释：
+{"has_handwriting": true 或 false, "reason": "一句话说明判断依据，如：答题区域有蓝色手写字迹/整页只有印刷题目，无任何笔迹"}
+
+要求：
+1. has_handwriting 表示图中是否存在学生手写作答。有任意一处手写笔迹（哪怕只有一道题写了）就是 true。
+2. reason 用简短中文说明。
+3. 只输出 JSON，不要任何额外文字，字符串内不要换行。"""
+
+
+SAME_PAPER_PROMPT = """你是试卷比对助手。请判断下面两张图片是否属于【同一份试卷】（同一场考试、同一科目、同一套卷）。
+
+判断依据：试卷标题/科目、题号排版、题目内容、版式结构是否一致。注意：第一张是试卷
+（可能只有题目没有作答），第二张是答题卡（学生的作答纸），两张属于同一份卷子时，
+它们的题目/题号/科目应当对得上。
+
+只输出一个 JSON 对象，不要任何解释：
+{"same": true 或 false, "confidence": 0到100的整数, "reason": "一句话说明判断依据"}
+
+要求：
+1. same 表示是否同一份试卷；confidence 表示判断可信度（0~100）。
+2. 无法确定时 same 填 false、confidence 填一个较低的值，并在 reason 里说明为什么拿不准。
+3. 只输出 JSON，不要任何额外文字，字符串内不要换行。"""
+
+
+MATCH_PROMPT = """你是试卷题目与答题卡答案的匹配助手。我会给你一份试卷的题目列表，以及一张答题卡图片，
+请把每一道题和答题卡上对应的学生作答建立映射。
+
+【试卷题目列表】
+{questions}
+
+请仔细看答题卡图片，按题号、答题区域、版面位置把每道题对应的学生答案找出来。
+
+只输出一个 JSON 对象，不要任何解释，格式如下：
+{{"matches":[{{"question_no":"3","student_answer":"学生在这道题写的答案内容","confidence":0到100的整数,"matched":true 或 false}}]}}
+
+要求：
+1. question_no 必须与题目列表里的题号一一对应，不要漏题、不要加题。
+2. student_answer 是答题卡上这道题对应的学生作答原文（填涂的选项写选项字母，如"A"；手写的写内容）。
+3. confidence 表示「这道题题目与答案对应关系」的可信度（0~100）：题号清晰、位置明确、能确定对得上给高分；题号看不清、版面混乱、拿不准对应关系给低分。
+4. matched 表示这道题是否在答题卡上找到了对应的作答；找不到就 matched=false、student_answer 填空字符串。
+5. 只输出 JSON，不要任何额外文字，字符串内不要换行。"""
+
+
+def detect_handwriting(image_path: str) -> dict:
+    """检测试卷/答题卡图片中是否存在学生手写作答。
+
+    返回 {"ok":True,"has_handwriting":bool,"reason":str} 或 {"ok":False,"error":str}。
+    检测失败时调用方按「无法确定」处理，不阻断主流程。
+    """
+    size = _image_size(image_path)
+    hint = _shape_hint(size, "试卷/答题卡")
+    if hint:
+        return {"ok": False, "error": hint}
+    try:
+        img, mime = _encode_image(image_path)
+        parsed, raw = _call_vision_with_retry(HANDWRITING_PROMPT, img, mime)
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": f"视觉模型调用失败：{e}"}
+    if not isinstance(parsed, dict) or "has_handwriting" not in parsed:
+        return {"ok": False, "raw": raw, "error": "模型输出无法解析为手写检测结果"}
+    hw = parsed.get("has_handwriting")
+    if not isinstance(hw, bool):
+        # 模型可能给 "true"/"false" 字符串
+        if isinstance(hw, str) and hw.strip().lower() == "true":
+            hw = True
+        elif isinstance(hw, str) and hw.strip().lower() == "false":
+            hw = False
+        else:
+            return {"ok": False, "raw": raw, "error": "手写检测结果格式异常"}
+    return {"ok": True, "has_handwriting": hw,
+            "reason": str(parsed.get("reason", "")).strip(), "raw": raw}
+
+
+def verify_same_paper(paper_path: str, sheet_path: str) -> dict:
+    """同卷校验：判断试卷与答题卡是否属于同一份试卷。
+
+    返回 {"ok":True,"same":bool,"confidence":int,"reason":str} 或 {"ok":False,"error":str}。
+    两张图同时发给视觉模型比对（多模态消息里放两张图）。
+    """
+    try:
+        img1, mime1 = _encode_image(paper_path)
+        img2, mime2 = _encode_image(sheet_path)
+        raw = _call_vision_two_images(
+            SAME_PAPER_PROMPT, img1, mime1, img2, mime2)
+        parsed = _parse_json_fence(raw)
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": f"视觉模型调用失败：{e}"}
+    if not isinstance(parsed, dict) or "same" not in parsed:
+        return {"ok": False, "raw": raw, "error": "模型输出无法解析为同卷校验结果"}
+    same = parsed.get("same")
+    if not isinstance(same, bool):
+        if isinstance(same, str) and same.strip().lower() == "true":
+            same = True
+        elif isinstance(same, str) and same.strip().lower() == "false":
+            same = False
+        else:
+            return {"ok": False, "raw": raw, "error": "同卷校验结果格式异常"}
+    try:
+        confidence = int(float(parsed.get("confidence", 0)))
+    except (TypeError, ValueError):
+        confidence = 0
+    confidence = max(0, min(100, confidence))
+    return {"ok": True, "same": same, "confidence": confidence,
+            "reason": str(parsed.get("reason", "")).strip(), "raw": raw}
+
+
+def judge_questions(questions: list[dict]) -> list[dict]:
+    """对一组「题目+学生作答」判对错，返回错题列表（只保留判为做错的题）。
+
+    questions: [{question_no,question_text,student_answer,knowledge_point,confidence,...}]
+    返回 [{question_no,question_text,student_answer,error_type,knowledge_point,
+          correct_answer,solution,confidence,bbox}]，只含 is_wrong=true 的题。
+    判错失败（无法确定对错）的题按「不误报」原则跳过。
+    """
+    items = []
+    for q in questions:
+        if not isinstance(q, dict):
+            continue
+        question_text = str(q.get("question_text", "")).strip()
+        student_answer = str(q.get("student_answer", "")).strip()
+        knowledge_point = str(q.get("knowledge_point", "")).strip()
+        judge = _judge_wrong(question_text, student_answer, knowledge_point)
+        if judge is None or not judge["is_wrong"]:
+            continue
+        items.append({
+            "question_no": str(q.get("question_no", "")).strip(),
+            "question_text": question_text,
+            "student_answer": student_answer,
+            "error_type": judge["error_type"],
+            "knowledge_point": knowledge_point,
+            "correct_answer": judge["correct_answer"],
+            "solution": judge["solution"],
+            "confidence": q.get("confidence"),
+            "bbox": q.get("bbox"),
+        })
+    return items
+
+
+def match_questions(questions: list[dict], sheet_path: str) -> dict:
+    if not questions:
+        return {"ok": False, "error": "没有可匹配的题目"}
+    qlist = []
+    for q in questions:
+        no = str(q.get("question_no", "")).strip()
+        text = str(q.get("question_text", "")).strip()
+        qlist.append(f"题号 {no}：{text}")
+    prompt = MATCH_PROMPT.format(questions="\n".join(qlist))
+    try:
+        img, mime = _encode_image(sheet_path)
+        parsed, raw = _call_vision_with_retry(prompt, img, mime)
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": f"视觉模型调用失败：{e}"}
+    if isinstance(parsed, list):
+        parsed = {"matches": parsed}
+    if not isinstance(parsed, dict) or "matches" not in parsed:
+        return {"ok": False, "raw": raw, "error": "模型输出无法解析为匹配结果"}
+    matches = []
+    for m in parsed.get("matches", []):
+        if not isinstance(m, dict):
+            continue
+        no = str(m.get("question_no", "")).strip()
+        if not no:
+            continue
+        matched = m.get("matched")
+        if isinstance(matched, str):
+            matched = matched.strip().lower() == "true"
+        elif not isinstance(matched, bool):
+            matched = True  # 缺省按「有作答」处理
+        try:
+            confidence = int(float(m.get("confidence", 0)))
+        except (TypeError, ValueError):
+            confidence = 0
+        confidence = max(0, min(100, confidence))
+        matches.append({
+            "question_no": no,
+            "student_answer": str(m.get("student_answer", "")).strip(),
+            "confidence": confidence,
+            "matched": matched,
+        })
+    if not matches:
+        return {"ok": False, "raw": raw, "error": "未匹配到任何题目的作答"}
+    return {"ok": True, "matches": matches, "raw": raw}
 
 
 def _judge_wrong(question: str, student_answer: str = "",
@@ -697,6 +953,59 @@ def _parse_bbox(v) -> list[int] | None:
     return [x1, y1, x2, y2]
 
 
+def _extract_questions_raw(image_path: str) -> tuple[list[dict] | None, str, str]:
+    """只提取试卷题目（题干+作答+知识点+bbox，不判对错）。
+
+    返回 (questions, raw, error)；questions 为 None 表示提取失败（error 说明原因）。
+    供 extract_questions 和 extract_mistakes 共用，避免重复代码。
+    """
+    size = _image_size(image_path)
+    hint = _shape_hint(size, "试卷")
+    if hint:
+        return None, "", hint
+    try:
+        img, mime = _encode_image(image_path)
+        parsed, raw = _call_vision_with_retry(MISTAKE_PROMPT, img, mime)
+    except Exception as e:  # noqa: BLE001
+        return None, "", f"视觉模型调用失败：{e}"
+    if isinstance(parsed, list):
+        parsed = {"questions": parsed}          # 模型可能直接输出数组，包成对象
+    if not parsed or "questions" not in parsed:
+        return None, raw, "模型输出无法解析为题目 JSON（可能照片太糊或不是试卷）"
+    questions = parsed.get("questions", [])
+    if not questions:
+        where = f"{size[0]}×{size[1]} 的图" if size else "这张图"
+        return None, raw, (f"{where}里没有识别到题目：可能只拍到了分数/表头没拍到题目，"
+                           "或照片太糊。请重拍整页试卷（含题目）再试。")
+    return questions, raw, ""
+
+
+def extract_questions(image_path: str) -> dict:
+    """提取试卷题目列表（不判对错）。用于「试卷+答题卡」分离流程：试卷负责提供题目，
+    答题卡负责提供学生作答，题目与作答的匹配由 match_questions 完成。
+
+    返回 {"ok":True,"questions":[{question_no,question_text,student_answer,knowledge_point,bbox}]}
+    或 {"ok":False,"error"}。注意：试卷本身可能没有手写作答，student_answer 常为空。
+    """
+    questions, raw, err = _extract_questions_raw(image_path)
+    if questions is None:
+        return {"ok": False, "raw": raw, "error": err}
+    out = []
+    for q in questions:
+        if not isinstance(q, dict):
+            continue
+        out.append({
+            "question_no": str(q.get("question_no", "")).strip(),
+            "question_text": str(q.get("question_text", "")).strip(),
+            "student_answer": str(q.get("student_answer", "")).strip(),
+            "knowledge_point": str(q.get("knowledge_point", "")).strip(),
+            "bbox": _parse_bbox(q.get("bbox")),
+        })
+    if not out:
+        return {"ok": False, "raw": raw, "error": "未提取到有效题目"}
+    return {"ok": True, "questions": out, "raw": raw}
+
+
 def extract_mistakes(image_path: str) -> dict:
     """提取错题。两步流程：
     1) 视觉模型无差别提取所有题目（题干+作答+bbox，不判对错、不写解题过程）；
@@ -704,26 +1013,9 @@ def extract_mistakes(image_path: str) -> dict:
 
     返回 {"ok":True,"mistakes":[...],"raw"} 或 {"ok":False,"error"}。
     """
-    size = _image_size(image_path)
-    hint = _shape_hint(size, "试卷")
-    if hint:
-        return {"ok": False, "error": hint}
-    try:
-        img, mime = _encode_image(image_path)
-        parsed, raw = _call_vision_with_retry(MISTAKE_PROMPT, img, mime)
-    except Exception as e:  # noqa: BLE001
-        return {"ok": False, "error": f"视觉模型调用失败：{e}"}
-    if isinstance(parsed, list):
-        parsed = {"questions": parsed}          # 模型可能直接输出数组，包成对象
-    if not parsed or "questions" not in parsed:
-        return {"ok": False, "raw": raw,
-                "error": "模型输出无法解析为题目 JSON（可能照片太糊或不是试卷）"}
-    questions = parsed.get("questions", [])
-    if not questions:
-        where = f"{size[0]}×{size[1]} 的图" if size else "这张图"
-        return {"ok": False, "raw": raw,
-                "error": f"{where}里没有识别到题目：可能只拍到了分数/表头没拍到题目，"
-                         "或照片太糊。请重拍整页试卷（含题目和你的作答）再试。"}
+    questions, raw, err = _extract_questions_raw(image_path)
+    if questions is None:
+        return {"ok": False, "raw": raw, "error": err}
 
     # 第二步：对每道题用纯文本模型判对错，只保留做错的
     items = []

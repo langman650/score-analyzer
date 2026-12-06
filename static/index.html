@@ -649,15 +649,35 @@ body.guest #card-upload,body.guest #card-exams{display:none;}
   <section id="tab-mistake" class="hidden">
     <div class="card">
       <h2 id="mistake-title">错题整理</h2>
-      <div class="drop" id="mistake-drop">点击或拖入试卷照片<br>
-        <span class="hint">自动提取错题：题号、题目、你的答案、错因、知识点（最多 5 张）<br>
-          要拍整页试卷，题目和你在卷面上的作答都要在画面里（只截分数条/表头识别不出错题）</span>
-        <div class="preview-list" id="mistake-previews"></div>
+      <div class="hint" style="margin:0 0 12px;">第一步上传<strong>试卷</strong>（识别题目），第二步上传<strong>答题卡</strong>（识别学生作答）。<br>
+        试卷和答题卡都要拍完整、画面方正清晰；只传试卷时，试卷上的手写作答会作为临时兜底来源。</div>
+
+      <!-- 试卷上传 -->
+      <div class="drop" id="paper-drop">点击或拖入<b>试卷</b>照片<br>
+        <span class="hint">自动解析题目：题号、题干、知识点（单张完整试卷）</span>
+        <div class="preview-list" id="paper-previews"></div>
       </div>
-      <input type="file" id="mistake-file" accept="image/*" multiple class="hidden">
-      <div id="mistake-result-msg" class="drop-status err hidden"></div>
+      <input type="file" id="paper-file" accept="image/*" class="hidden">
+      <div id="paper-result-msg" class="drop-status err hidden"></div>
+
+      <!-- 试卷识别结果摘要（识别后显示） -->
+      <div id="paper-result" class="hidden" style="margin:10px 0 0;">
+        <div class="row" style="align-items:center;">
+          <span id="paper-summary" style="font-weight:600;"></span>
+        </div>
+      </div>
+
+      <!-- 答题卡上传入口（常驻显示，与试卷上传并列） -->
+      <div class="drop" id="sheet-drop" style="margin-top:14px;border-style:dashed;">点击或拖入<b>答题卡</b>照片<br>
+        <span class="hint">识别学生在答题卡上的作答，并与试卷题目匹配（单张完整答题卡；需先上传试卷）</span>
+        <div class="preview-list" id="sheet-previews"></div>
+      </div>
+      <input type="file" id="sheet-file" accept="image/*" class="hidden">
+      <div id="sheet-result-msg" class="drop-status err hidden"></div>
+
       <div id="mistake-extract-result" class="hidden">
         <h2>提取到的错题（勾选要入库的，逐条核对后入库）</h2>
+        <div id="match-warning" class="hidden" style="background:var(--warn-bg,#fff7e6);border:1px solid var(--warn-line,#ffd591);border-radius:8px;padding:8px 12px;margin:0 0 10px;font-size:13px;"></div>
         <div class="row">
           <label>所属考试</label><select id="mistake-exam"></select>
           <input id="mistake-exam-new" placeholder="新考试名称，如 2026期末" class="hidden" style="width:180px">
@@ -768,6 +788,6 @@ body.guest #card-upload,body.guest #card-exams{display:none;}
 <!-- 报告导出（PDF）：屏幕隐藏，打印时填充内容 -->
 <div id="report-pdf"></div>
 
-<script src="/static/app.js?v=20261201e"></script>
+<script src="/static/app.js?v=20261205b"></script>
 </body>
 </html>

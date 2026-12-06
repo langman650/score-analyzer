@@ -1,0 +1,28 @@
+name: config-check
+
+# 两条最便宜的闸：配置模板不能漂移、Python 文件不能有语法错。
+# 不装依赖、不跑业务测试，整个 job 十几秒，所以 push 和 PR 都跑。
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: deploy/env.example 与 config.py 的 SPECS 是否一致
+        run: python config.py check-env-example
+
+      - name: 生效配置能否正常解析（缺 .env 时应只告警、不崩溃）
+        run: python config.py
+
+      - name: Python 语法检查（只编译，不导入，无需依赖）
+        run: python -m compileall -q .

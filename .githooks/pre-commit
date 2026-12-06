@@ -1,0 +1,72 @@
+#!/bin/sh
+# 提交前检查（本项目只做两件最便宜、最值得拦的事）
+#
+#   1. deploy/env.example 是否与 config.py 的 SPECS 一致
+#      不一致 = 别人照模板配不到新加的配置项，或者模板里留着一个已删除的变量。
+#      这条就是为「代码加了变量、模板忘了」设的闸。
+#   2. 改动过的 .py 文件语法是否通过（只编译不导入，不需要装依赖）。
+#
+# 启用一次即可：git config core.hooksPath .githooks
+# 临时跳过：git commit --no-verify
+# 设计原则：机器上没有 python 就放行并提示，别让环境问题挡住提交。
+
+set -u
+
+PY=""
+for c in python3 python py; do
+    if command -v "$c" >/dev/null 2>&1; then
+        PY="$c"
+        break
+    fi
+done
+
+if [ -z "$PY" ]; then
+    echo "[pre-commit] 没找到 python，跳过配置/语法检查（装了 python 后自动生效）"
+    exit 0
+fi
+
+fail=0
+
+# ---- 1. 配置模板漂移 ----
+if [ -f config.py ]; then
+    if ! "$PY" config.py check-env-example >/tmp/wb_env_check.$$ 2>&1; then
+        echo "[pre-commit] ✗ deploy/env.example 与 config.py 的 SPECS 不一致："
+        sed 's/^/    /' /tmp/wb_env_check.$$ 2>/dev/null || cat /tmp/wb_env_check.$$
+        echo "    修法：python config.py env-example --write  然后把模板一起提交"
+        fail=1
+    fi
+    rm -f /tmp/wb_env_check.$$
+fi
+
+# ---- 2. 改动过的 py 文件语法 ----
+# 注意：不要用 xargs —— Windows 的 git bash 里环境变量太大，xargs 会直接
+# 「environment is too large for exec」，把正常文件误判成语法错误。
+staged_py=$(git diff --cached --name-only --diff-filter=ACM -- '*.py' || true)
+if [ -n "$staged_py" ]; then
+    tmp_list=$(mktemp 2>/dev/null || echo "/tmp/wb_pylist.$$")
+    tmp_err=$(mktemp 2>/dev/null || echo "/tmp/wb_pyerr.$$")
+    printf '%s\n' "$staged_py" > "$tmp_list"
+    : > "$tmp_err"
+    bad=""
+    while IFS= read -r f; do
+        [ -z "$f" ] && continue
+        # py_compile 只解析、不 import，缺依赖也照样能过
+        if ! "$PY" -m py_compile "$f" 2>>"$tmp_err"; then
+            bad="$bad $f"
+        fi
+    done < "$tmp_list"
+    if [ -n "$bad" ]; then
+        echo "[pre-commit] ✗ 以下文件语法有错："
+        sed 's/^/    /' "$tmp_err" 2>/dev/null || true
+        echo "    文件：$bad"
+        fail=1
+    fi
+    rm -f "$tmp_list" "$tmp_err"
+fi
+
+if [ "$fail" -ne 0 ]; then
+    echo "[pre-commit] 检查未通过，提交已拦下。确认是误报可用 git commit --no-verify 跳过。"
+    exit 1
+fi
+
+exit 0
