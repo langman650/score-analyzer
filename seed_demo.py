@@ -27,8 +27,11 @@ else:
     print("未指定 --phone：数据写成无主数据（user_id=0），任何账号都看不到；")
     print("要归到某账号请用：python migrate_legacy.py --phone <手机号> --apply\n")
 
-if db.list_exams(user_id):
-    print(f"user_id={user_id} 已有 {len(db.list_exams(user_id))} 场考试，不再重复造演示数据。")
+# 多学生档案后，所有业务表都带 student_id；演示数据统一写到默认档案（student_id=0 =「我的孩子」）
+SID = 0
+
+if db.list_exams(user_id, SID):
+    print(f"user_id={user_id} 已有 {len(db.list_exams(user_id, SID))} 场考试，不再重复造演示数据。")
     print("（要重造请先清库，或换一个账号）")
     sys.exit(0)
 
@@ -38,7 +41,7 @@ exams = [
     ("初二上期中", "2026-10-28", ""),
     ("初二上第二次月考", "2026-11-20", ""),
 ]
-exam_ids = [db.add_exam(user_id, n, d, note) for n, d, note in exams]
+exam_ids = [db.add_exam(user_id, SID, n, d, note) for n, d, note in exams]
 
 # (subject, score, full, rank, rank_total)
 scores = [
@@ -49,8 +52,8 @@ scores = [
 
 for subj, seq in scores:
     for eid, (s, f, r, rt) in zip(exam_ids, seq):
-        db.upsert_scores(user_id, eid, [{"subject": subj, "score": s, "full_score": f,
-                                        "rank": r, "rank_total": rt}])
+        db.upsert_scores(user_id, SID, eid, [{"subject": subj, "score": s, "full_score": f,
+                                              "rank": r, "rank_total": rt}])
 
 # 错题（直接 confirmed，演示薄弱点统计）
 mistakes = {
@@ -67,12 +70,12 @@ mistakes = {
 }
 for subj, items in mistakes.items():
     for qno, qtext, ans, etype, kp in items:
-        db.add_mistakes(user_id, exam_ids[-1], subj, [{
+        db.add_mistakes(user_id, SID, exam_ids[-1], subj, [{
             "question_no": qno, "question_text": qtext, "student_answer": ans,
             "error_type": etype, "knowledge_point": kp}], status="confirmed")
 
 print("演示数据已写入（user_id=%d）：" % user_id)
-print("  考试：", [e["name"] for e in db.list_exams(user_id)])
-print("  成绩条数：", len(db.list_scores(user_id)))
-print("  错题条数：", len(db.list_mistakes(user_id)))
-print("  薄弱点：", db.weak_points(user_id))
+print("  考试：", [e["name"] for e in db.list_exams(user_id, SID)])
+print("  成绩条数：", len(db.list_scores(user_id, SID)))
+print("  错题条数：", len(db.list_mistakes(user_id, SID)))
+print("  薄弱点：", db.weak_points(user_id, SID))

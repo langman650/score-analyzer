@@ -1,4 +1,4 @@
-"""成绩分析工具服务。默认只绑 127.0.0.1，由 Nginx 反代对外。
+"""小启程 · 成绩分析 服务。默认只绑 127.0.0.1，由 Nginx 反代对外。
 
 接口：
   元信息：
@@ -58,7 +58,7 @@ async def _lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="成绩分析工具", lifespan=_lifespan)
+app = FastAPI(title="小启程 · 成绩分析", lifespan=_lifespan)
 
 db.init_db()
 

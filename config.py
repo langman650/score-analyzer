@@ -1,4 +1,4 @@
-"""成绩分析工具配置。
+"""小启程 · 成绩分析 配置。
 
 一条规矩：**每个可配项的环境变量名、类型、默认值、说明、示例值，只在下面 SPECS 里登记一次。**
 `deploy/env.example` 由本文件生成（`python config.py env-example --write`），不许手改；
@@ -329,7 +329,7 @@ def print_effective(stream=None) -> None:
 # ============================ env.example 生成 ============================
 
 _HEADER = """\
-# 成绩分析工具 —— 环境变量模板
+# 小启程 · 成绩分析 —— 环境变量模板
 #
 # ⚠ 本文件由 `python config.py env-example --write` 从 config.py 的 SPECS 生成，别手改：
 #   手工编辑下次生成会被覆盖，两边又不一致了。要加/改配置项，改 SPECS 再重新生成。

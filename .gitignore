@@ -25,6 +25,9 @@ uploads/
 *.bak-*
 _tmp_*
 
+# 例外：README 用到的界面截图（演示数据，脱敏）
+!docs/screenshots/*.png
+
 # ---- Python ----
 __pycache__/
 *.py[cod]
