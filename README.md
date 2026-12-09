@@ -10,9 +10,9 @@
 
 ![成绩曲线](docs/screenshots/home.png)
 
-**错题整理** —— 试卷 + 答题卡分离上传，错因归类，导出错题本 PDF
+**错题详情** —— 题目原图 + 你的答案 / 正确答案对比 + 错因 + 解题过程，复习用
 
-![错题整理](docs/screenshots/mistake.png)
+![错题详情](docs/screenshots/mistake-detail.png)
 
 **薄弱点** —— 按知识点汇总错题，定位最该补的地方
 

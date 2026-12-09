@@ -56,23 +56,37 @@ for subj, seq in scores:
                                               "rank": r, "rank_total": rt}])
 
 # 错题（直接 confirmed，演示薄弱点统计）
+# (题号, 题目, 学生答案, 错因, 知识点, 正确答案, 解题过程)
 mistakes = {
     "数学": [
-        ("3", "解一元二次方程 x²-5x+6=0", "x=2", "计算错误", "一元二次方程"),
-        ("5", "化简分式 (x²-1)/(x-1)", "x+1", "审题失误", "分式运算"),
-        ("8", "求二次函数顶点", "（空）", "空白", "二次函数"),
-        ("12", "证明三角形全等", "错用SAS", "概念不清", "三角形全等"),
+        ("3", "解一元二次方程 x²-5x+6=0", "x=2", "计算错误", "一元二次方程",
+         "x=2 或 x=3",
+         "因式分解：x²-5x+6=(x-2)(x-3)=0，得 x=2 或 x=3。学生只写了 x=2，漏了 x=3 这个根。"),
+        ("5", "化简分式 (x²-1)/(x-1)", "x+1", "审题失误", "分式运算",
+         "x+1（x≠1）",
+         "x²-1=(x-1)(x+1)，约去 (x-1) 得 x+1，但需注明 x≠1（分母不为零）。学生漏写了定义域限制。"),
+        ("8", "求二次函数 y=x²-4x+3 的顶点坐标", "（空）", "空白", "二次函数",
+         "顶点 (2, -1)",
+         "配方法：y=(x-2)²-1，顶点为 (2, -1)。也可用顶点公式 x=-b/2a=2，再代入求 y。"),
+        ("12", "证明：两三角形满足两边及其夹角对应相等，则全等", "错用SAS", "概念不清", "三角形全等",
+         "用 SAS 判定定理",
+         "两边及其夹角对应相等的两个三角形全等（SAS）。学生误把「夹角」写成「任意角」，条件不成立。"),
     ],
     "英语": [
-        ("1", "完形填空第2空", "选B", "概念不清", "动词时态"),
-        ("4", "阅读理解第3题", "选C", "审题失误", "阅读理解"),
+        ("1", "完形填空第2空：She ___ to school every day.", "选B(go)", "概念不清", "动词时态",
+         "goes",
+         "主语 She 为第三人称单数，一般现在时动词加 -s，故用 goes。"),
+        ("4", "阅读理解第3题：The word \"it\" refers to ___", "选C", "审题失误", "阅读理解",
+         "选 A（前一句的主语 the plan）",
+         "代词 it 指代前一句出现的主语 the plan，需回到原文定位，不能凭语感猜。"),
     ],
 }
 for subj, items in mistakes.items():
-    for qno, qtext, ans, etype, kp in items:
+    for qno, qtext, ans, etype, kp, correct, solution in items:
         db.add_mistakes(user_id, SID, exam_ids[-1], subj, [{
             "question_no": qno, "question_text": qtext, "student_answer": ans,
-            "error_type": etype, "knowledge_point": kp}], status="confirmed")
+            "error_type": etype, "knowledge_point": kp,
+            "correct_answer": correct, "solution": solution}], status="confirmed")
 
 print("演示数据已写入（user_id=%d）：" % user_id)
 print("  考试：", [e["name"] for e in db.list_exams(user_id, SID)])
