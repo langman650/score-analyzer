@@ -13,8 +13,10 @@
 set -u
 
 PY=""
-for c in python3 python py; do
-    if command -v "$c" >/dev/null 2>&1; then
+# Windows 上 python3 可能是应用商店占位符：command -v 能查到、跑起来却直接失败。
+# 所以不能只看 command -v，要用 -c 真跑一次再认。
+for c in python python3 py; do
+    if command -v "$c" >/dev/null 2>&1 && "$c" -c "raise SystemExit(0)" >/dev/null 2>&1; then
         PY="$c"
         break
     fi
@@ -29,13 +31,14 @@ fail=0
 
 # ---- 1. 配置模板漂移 ----
 if [ -f config.py ]; then
-    if ! "$PY" config.py check-env-example >/tmp/wb_env_check.$$ 2>&1; then
+    # 不落 /tmp：Windows 的 git bash 里 /tmp 重定向失败会让这条检查永远报错，
+    # 一旦大家习惯性 --no-verify，闸就形同虚设。直接收 stdout/stderr 判断。
+    if ! env_out=$("$PY" config.py check-env-example 2>&1); then
         echo "[pre-commit] ✗ deploy/env.example 与 config.py 的 SPECS 不一致："
-        sed 's/^/    /' /tmp/wb_env_check.$$ 2>/dev/null || cat /tmp/wb_env_check.$$
+        printf '%s\n' "$env_out" | sed 's/^/    /' 2>/dev/null || printf '%s\n' "$env_out"
         echo "    修法：python config.py env-example --write  然后把模板一起提交"
         fail=1
     fi
-    rm -f /tmp/wb_env_check.$$
 fi
 
 # ---- 2. 改动过的 py 文件语法 ----
