@@ -48,10 +48,10 @@ python seed_demo.py --phone 138XXXXXXXX
 ## 验收
 
 ```bash
-python verify_users.py        # 本地 59 项（临时库 + 真实 HTTP），一条命令退出码 0/1
+python verify_users.py        # 本地 88 项（临时库 + 真实 HTTP），一条命令退出码 0/1
 ```
 
-线上冒烟 `python3 deploy/smoke_online.py`（26 项）。详细验收口径与设计见 [docs/开发协作与踩坑.md](docs/开发协作与踩坑.md)。
+线上冒烟 `python3 deploy/smoke_online.py`（24 项检查）。详细验收口径与设计见 [docs/开发协作与踩坑.md](docs/开发协作与踩坑.md)。
 
 ## 目录
 
@@ -64,16 +64,17 @@ config.py              配置唯一出处（SPECS 登记每个可配项；env.ex
 admin_create_user.py   管理员命令行开号/列账号/改密
 seed_demo.py           演示数据（可指定 --phone 写到某账号）
 migrate_legacy.py      老数据（user_id=0）认领到某账号
-verify_users.py        本地硬验收 59 项
+verify_users.py        本地硬验收 88 项
 static/                前端页面（Chart.js 曲线 + 部署开关适配）
 deploy/                云端部署产物（install.sh / systemd / nginx / .env 模板 / 线上冒烟）
-docs/                  功能详解 / 用户与安全 / 云端部署 / 开发协作 / 视觉模型
+docs/                  功能详解 / 用户与安全 / 多孩子隔离 / 云端部署 / 开发协作 / 视觉模型
 ```
 
 ## 更多文档
 
 - [docs/功能详解.md](docs/功能详解.md) —— 各功能完整说明
 - [docs/用户与安全.md](docs/用户与安全.md) —— 账号 / 短信验证码 / 密码复杂度 / 数据隔离
+- [docs/多孩子账号与数据隔离.md](docs/多孩子账号与数据隔离.md) —— 一账号多孩子的隔离模型、越权拦截、真踩过的坑
 - [docs/云端部署.md](docs/云端部署.md) —— 线上部署、运维、凭据管理
 - [docs/开发协作与踩坑.md](docs/开发协作与踩坑.md) —— 人与 AI 结对协作、踩坑实录、验收设计
 - [docs/视觉模型.md](docs/视觉模型.md) —— 本机 Ollama 视觉模型配置
