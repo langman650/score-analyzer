@@ -259,11 +259,12 @@ function bindSendCode(btn, phoneId, purpose) {
 bindSendCode($('reg-send'), 'reg-phone', 'register');
 bindSendCode($('reset-send'), 'reset-phone', 'reset');
 
-function onAuthed(d) {
+async function onAuthed(d) {
   localStorage.setItem(TOKEN_KEY, d.token);
   ME = d.user;
   hideAuth();    // 先恢复已登录的页签与操作入口
   applyUser();   // 再按身份填昵称/头像、显隐用户管理
+  await loadStudents();  // 加载孩子档案，确定当前学生并渲染切换器（多孩账号必需）
   initData();
 }
 
