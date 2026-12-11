@@ -1,4 +1,4 @@
-// 小启程 · 成绩分析 前端。所有接口走后端 /api/*，按登录用户隔离，数据只在本地。
+// WorkBuddy · 成绩分析 前端。所有接口走后端 /api/*，按登录用户隔离，数据只在本地。
 const $ = (id) => document.getElementById(id);
 const TOKEN_KEY = 'score_token';
 let ME = null; // {id, phone, nickname}
@@ -992,7 +992,7 @@ async function exportReport() {
     ${alertHtml ? `<h2>警戒提醒</h2>` + alertHtml : ''}
     <h2>薄弱点汇总（${esc(subject)}）</h2>
     ${weakHtml}
-    <div class="rp-foot">本报告由「小启程 · 成绩分析」自动生成，仅供家校沟通参考。</div>
+    <div class="rp-foot">本报告由「WorkBuddy · 成绩分析」自动生成，仅供家校沟通参考。</div>
   `;
   // 预解码图表图（dataURL）+ 等一次渲染布局后再打印，避免预览空白/先 0KB
   await _preloadImage(chartImg);
@@ -1573,7 +1573,7 @@ async function exportMistakePDF() {
         <div class="rp-sub">共 ${items.length} 道错题 · 生成于 ${ts}</div>
       </div>
       <div class="mq-wrap">${cards.join('')}</div>
-      <div class="rp-foot">本错题本由「小启程 · 成绩分析」自动生成，仅供学习辅导参考。</div>
+      <div class="rp-foot">本错题本由「WorkBuddy · 成绩分析」自动生成，仅供学习辅导参考。</div>
     `;
 
     // 先把所有原题图提前解码完成，再让浏览器完成一次渲染布局，最后才触发打印。
