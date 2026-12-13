@@ -619,6 +619,54 @@ def _vision_gate() -> None:
         _err(503, msg)
 
 
+# ---------------------------------------------------------------- 写入侧防抖（限流 / 幂等）
+
+# 识别请求防连点：同用户同类识别，最小间隔内的重复请求直接 429。
+# 只靠前端把按钮 disabled 不够——刷新页面、双开标签页、手机端手抖连点都会绕过
+# 按钮状态，而一次重复上传就是一次完整的大模型调用：既烧钱，又可能给同一份资料
+# 灌出两份结果、把同一场考试拆成两条。
+_EXTRACT_LAST_AT: dict[tuple[int, str], float] = {}
+
+
+def _throttle_extract(user: dict, kind: str) -> None:
+    """同用户同类识别请求做最小间隔限制；被拦时尚未产生任何识别调用。"""
+    now = time.time()
+    gap = float(config.EXTRACT_MIN_INTERVAL_SECONDS)
+    # 顺手清过期键，避免内存字典跟着用户数无限增长
+    for k, t in list(_EXTRACT_LAST_AT.items()):
+        if now - t > 300:
+            _EXTRACT_LAST_AT.pop(k, None)
+    key = (int(user["id"]), kind)
+    last = _EXTRACT_LAST_AT.get(key)
+    if last is not None and now - last < gap:
+        wait = max(1, int(round(gap - (now - last))))
+        _err(429, f"操作太快了，请 {wait} 秒后再试（重复上传会重复消耗识别次数）")
+    _EXTRACT_LAST_AT[key] = now
+
+
+# 保存类接口幂等：前端每次「确认」生成一个 request_id，网络重试/用户连点时
+# 同一个 id 只写一次，后续请求直接回放第一次的结果。
+# 没有 request_id 时完全退化为原来的行为（兼容旧前端与脚本）。
+_IDEM_CACHE: dict[tuple[int, str], tuple[float, dict]] = {}
+
+
+def _idem_hit(user_id: int, request_id: str) -> dict | None:
+    if not request_id:
+        return None
+    now = time.time()
+    for k, (t, _v) in list(_IDEM_CACHE.items()):
+        if now - t > config.IDEMPOTENT_TTL_SECONDS:
+            _IDEM_CACHE.pop(k, None)
+    item = _IDEM_CACHE.get((int(user_id), request_id))
+    return item[1] if item else None
+
+
+def _idem_put(user_id: int, request_id: str, resp: dict) -> None:
+    if not request_id:
+        return
+    _IDEM_CACHE[(int(user_id), request_id)] = (time.time(), resp)
+
+
 @app.post("/api/extract/scores")
 def extract_scores(request: Request, files: list[UploadFile] = File(...)):
     # 同步路由：FastAPI 自动丢线程池执行。识别涉及阻塞的视觉 API 调用（单张可达 20s），
@@ -627,6 +675,7 @@ def extract_scores(request: Request, files: list[UploadFile] = File(...)):
     _vision_gate()
     if len(files) > 5:
         _err(400, "一次最多上传 5 张图片")
+    _throttle_extract(user, "scores")
     return JSONResponse(_extract_multi(user["id"], files, "scores"))
 
 
@@ -636,6 +685,7 @@ def extract_mistakes(request: Request, files: list[UploadFile] = File(...)):
     _vision_gate()
     if len(files) > 5:
         _err(400, "一次最多上传 5 张图片")
+    _throttle_extract(user, "mistakes")
     return JSONResponse(_extract_multi(user["id"], files, "mistakes"))
 
 
@@ -656,6 +706,7 @@ def extract_paper(request: Request, file: UploadFile = File(...)):
     import extractor
     user = _bearer(request)
     _vision_gate()
+    _throttle_extract(user, "paper")
     path = _save_upload(user["id"], file)
     try:
         r = extractor.extract_questions(path)
@@ -730,6 +781,7 @@ def extract_answer_sheet(request: Request, file: UploadFile = File(...),
     if not isinstance(qlist, list) or not qlist:
         _err(400, "缺少试卷题目，请先上传试卷再上传答题卡")
 
+    _throttle_extract(user, "sheet")
     path = _save_upload(user["id"], file)
     try:
         # 1) 检测答题卡是否有有效手写作答
@@ -871,6 +923,13 @@ def _extract_multi(user_id: int, files: list[UploadFile], kind: str) -> dict:
                 key = "scores" if kind == "scores" else "mistakes"
                 if key in r:
                     merged.setdefault(key, []).extend(r.get(key, []))
+                # 多张成绩单：名称/日期取「第一张抄到的」。前一张没抄到就补后面这张的，
+                # 但绝不用后一张覆盖前一张——同名同日期的去重就靠这一组值，不能被后面的图带偏。
+                if kind == "scores":
+                    if not (merged.get("exam_name") or "").strip() and (r.get("exam_name") or "").strip():
+                        merged["exam_name"] = r["exam_name"]
+                    if not (merged.get("exam_date") or "").strip() and (r.get("exam_date") or "").strip():
+                        merged["exam_date"] = r["exam_date"]
         else:
             # 识别失败：原图也别留，删掉（失败原因已写进日志 journal）
             try:
@@ -1022,6 +1081,14 @@ def create_exam(payload: dict, request: Request):
     name = (payload.get("name") or "").strip()
     raw_date = (payload.get("exam_date") or "").strip()
     scores = payload.get("scores") or []
+
+    # 幂等：前端一次「确认入库」生成一个 request_id，409→覆盖 这一段沿用同一个。
+    # 网络抖动后的重试、用户连点，同一个 id 只真正写一次，其余直接回放首次结果。
+    request_id = str(payload.get("request_id") or "").strip()
+    replay = _idem_hit(user["id"], request_id)
+    if replay is not None:
+        return replay
+
     if not name:
         _err(400, "考试名不能为空")
     if len(name) > 40:
@@ -1059,7 +1126,9 @@ def create_exam(payload: dict, request: Request):
         # 覆盖/新建时把缩略图路径挂到考试（新建时 add_exam 已带，这里兜底覆盖场景）
         db.set_exam_image(user["id"], sid, exam_id, payload["image"])
     n = db.upsert_scores(user["id"], sid, exam_id, scores)
-    return {"ok": True, "exam_id": exam_id, "saved": n, "overwritten": bool(dup)}
+    resp = {"ok": True, "exam_id": exam_id, "saved": n, "overwritten": bool(dup)}
+    _idem_put(user["id"], request_id, resp)
+    return resp
 
 
 @app.get("/api/exams")
@@ -1192,6 +1261,24 @@ def curve(request: Request, subject: str | None = None, student_id: int | None =
             flags.append(f"名次跌出前{settings['red_line_rank']}")
         p["alert"] = flags
 
+    # 数据连续性：环比跳变检测。
+    # 红线管的是「绝对值危不危险」，这一段管的是「和历史趋势连不连得上」——
+    # 幻觉造出来的假数据最典型的表现不是数值越界，而是突然冒出一个和趋势对不上的点。
+    # 只跟上一场**不同日期**的考试比：同一天多场（分科考、补考）互相比较没有意义；
+    # 满分未知（full_score=0，得分率不可信）的点也不参与比较，避免误报。
+    prev = None
+    for p in points:
+        if prev is not None and p["exam_date"] != prev["exam_date"]:
+            rate_ok = p["full_score"] > 0 and prev["full_score"] > 0
+            if rate_ok and abs(p["score_rate"] - prev["score_rate"]) >= config.CURVE_JUMP_SCORE_RATE:
+                p["alert"].append(
+                    f"得分率较上场异常跳变（{prev['score_rate']:.1f}% → {p['score_rate']:.1f}%），请核对本次数据")
+            if (p["rank"] is not None and prev["rank"] is not None
+                    and abs(p["rank"] - prev["rank"]) >= config.CURVE_JUMP_RANK):
+                p["alert"].append(
+                    f"名次较上场异常跳变（{prev['rank']} → {p['rank']}），请核对本次数据")
+        prev = p
+
     return {
         "subject": subject,
         "nickname": user["nickname"],
@@ -1219,6 +1306,25 @@ def confirm_mistakes(payload: dict, request: Request):
         _err(400, "缺 subject / items")
     if not exam_id and not exam_name:
         _err(400, "请选择已有考试，或输入新考试名称")
+
+    # 低置信度作答不许静默入库：答题卡匹配置信度低于阈值的题，必须由用户显式确认核对过
+    # 才允许落库。这是「识别错了但没报错」最容易漏的一类——题号对得上、字段也齐全，
+    # 值却可能接的是另一道题的作答。前端在这类情况下会弹确认框，确认后带 ack 重发。
+    if not payload.get("low_confidence_ack"):
+        low: list[str] = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            try:
+                c = it.get("confidence")
+                c = None if c in (None, "") else float(c)
+            except (TypeError, ValueError):
+                c = None
+            if c is not None and c < config.MATCH_LOW_CONFIDENCE:
+                low.append(str(it.get("question_no") or "?"))
+        if low:
+            _err(400, f"第 {'、'.join(low[:8])} 题的作答匹配置信度低于 "
+                      f"{config.MATCH_LOW_CONFIDENCE}%，请先核对「你的答案」后再入库")
     # 新建空考试：只建考试不录成绩（成绩后续可单独录入）
     if exam_name and not exam_id:
         if len(exam_name) > 40:

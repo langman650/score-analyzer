@@ -24,6 +24,11 @@ uploads/
 /tmp/
 *.bak-*
 _tmp_*
+# 本地调试脚本与临时凭据（截图脚本、token、调试开关，绝不上库）
+_shots.py
+_shot_token.txt
+_check_switcher.py
+docs/_poster.py
 
 # 例外：README 用到的界面截图（演示数据，脱敏）
 !docs/screenshots/*.png

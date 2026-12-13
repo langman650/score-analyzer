@@ -178,6 +178,10 @@ def init_db() -> None:
         # V2：AI 补写的解题过程（与人工确认过的 solution 分开存，不覆盖）
         _ensure_column(c, "mistakes", "ai_solution", "TEXT")
         _ensure_column(c, "mistakes", "ai_solution_status", "TEXT")
+        # 错因验收：判断依据（evidence）+ 错因分类置信度（confidence，REAL 存 0~100 或 NULL）。
+        # confidence 是模型对 error_type 分类的把握，只做展示标记，不改 error_type 本身。
+        _ensure_column(c, "mistakes", "evidence", "TEXT DEFAULT ''")
+        _ensure_column(c, "mistakes", "confidence", "REAL DEFAULT NULL")
         # 多学生档案：业务表加 student_id（默认 0 = 未分配，待迁移归到默认学生）
         _ensure_column(c, "exams", "student_id", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(c, "scores", "student_id", "INTEGER NOT NULL DEFAULT 0")
@@ -630,12 +634,14 @@ def add_mistakes(user_id: int, student_id: int, exam_id: int, subject: str,
         for it in items:
             c.execute(
                 "INSERT INTO mistakes(user_id,student_id,exam_id,subject,question_no,question_text,"
-                "student_answer,error_type,knowledge_point,correct_answer,solution,question_image,status,created_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "student_answer,error_type,knowledge_point,correct_answer,solution,question_image,"
+                "evidence,confidence,status,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (user_id, student_id, exam_id, subject, it.get("question_no"), it.get("question_text"),
                  it.get("student_answer"), it.get("error_type"),
                  it.get("knowledge_point"), it.get("correct_answer"), it.get("solution"),
-                 it.get("question_image"), status, now))
+                 it.get("question_image"), it.get("evidence", ""), it.get("error_confidence"),
+                 status, now))
             n += 1
     return n
 
@@ -653,7 +659,8 @@ def confirm_mistakes(user_id: int, student_id: int, ids: list[int]) -> int:
 def update_mistake(user_id: int, student_id: int, mid: int, fields: dict) -> bool:
     """用户修改某条错题后回写。fields 只更新传入的键。返回是否确实动到了本人本学生的记录。"""
     allowed = {"question_no", "question_text", "student_answer",
-               "error_type", "knowledge_point", "correct_answer", "solution"}
+               "error_type", "knowledge_point", "correct_answer", "solution",
+               "evidence"}
     sets = {k: v for k, v in fields.items() if k in allowed}
     if not sets:
         return False

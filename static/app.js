@@ -555,6 +555,7 @@ bindDrop('score-drop', 'score-file', 'score-previews', async (files) => {
     $('exam-name').value = d.exam_name || '';
     $('exam-date').value = d.exam_date || '';
     markDateMissing(!d.exam_date);   // 日期没识别到就高亮，提醒家长补填（F9）
+    markNameMissing(!d.exam_name);   // 名称没抄到也高亮：空着让家长手抄，不许模型编
     renderScoreTable(d.scores);
     // 缩略图：识别成功返回 thumbnail 相对路径，展示预览；入库时带上写进考试
     _pendingThumb = d.thumbnail || '';
@@ -589,6 +590,7 @@ async function doExtractScores(drop) {
     $('exam-name').value = d.exam_name || '';
     $('exam-date').value = d.exam_date || '';
     markDateMissing(!d.exam_date);
+    markNameMissing(!d.exam_name);
     renderScoreTable(d.scores);
     _pendingThumb = d.thumbnail || '';
     showThumbPreview(_pendingThumb);
@@ -669,14 +671,45 @@ $('exam-date').addEventListener('input', () => {
   if ($('exam-date').value) markDateMissing(false);
 });
 
+// 考试名缺失时的高亮：与「日期」「满分」同一套 need-fill 样式。
+// 名称是业务主键，模型抄不到时宁可空着让家长手抄卷头，也不能让模型编一个——
+// 编出来的名字看起来完全合法，靠肉眼逐字段核对根本看不出来。
+function markNameMissing(missing) {
+  const el = $('exam-name');
+  if (!el) return;
+  el.classList.toggle('need-fill', !!missing);
+  el.title = missing ? '卷面上没有识别到考试名称，请照抄卷头标题' : '';
+  const tip = $('exam-name-tip');
+  if (tip) tip.classList.toggle('hidden', !missing);
+}
+$('exam-name').addEventListener('input', () => {
+  if ($('exam-name').value.trim()) markNameMissing(false);
+});
+
+function makeRequestId() {
+  try {
+    if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+  } catch (_) { /* 老浏览器降级 */ }
+  return 'r' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+}
+
 $('score-save').addEventListener('click', async () => {
+  const btn = $('score-save');
+  if (btn.disabled) return;   // 请求还没回来时的第二次点击直接忽略，避免同一份数据写两遍
+  const name = $('exam-name').value.trim();
+  if (!name) {
+    markNameMissing(true);
+    $('exam-name').focus();
+    return alert('请填考试名');
+  }
   const payload = {
-    name: $('exam-name').value.trim(),
+    name,
     exam_date: $('exam-date').value || '',   // 留空交后端默认当天（F11）
     scores: readScoreTable(),
     image: _pendingThumb || '',
+    request_id: makeRequestId(),   // 幂等键：网络重试/连点不会重复入库
   };
-  if (!payload.name) return alert('请填考试名');
+  btn.disabled = true;
   try {
     let d;
     try {
@@ -697,7 +730,11 @@ $('score-save').addEventListener('click', async () => {
     showThumbPreview('');
     loadSubjects();
     loadExamList();
-  } catch (e) { alert(e.message); }
+  } catch (e) {
+    alert(e.message);
+  } finally {
+    btn.disabled = false;
+  }
 });
 $('score-cancel').addEventListener('click', () => {
   $('score-extract-result').classList.add('hidden');
@@ -1050,7 +1087,7 @@ function showMatchWarning(d) {
   const el = $('match-warning');
   const parts = [];
   if (d.low_confidence_count > 0) {
-    parts.push(`有 ${d.low_confidence_count} 道题答案匹配置信度低于 70%，请重点核对「你的答案」是否对应正确`);
+    parts.push(`有 ${d.low_confidence_count} 道题答案匹配置信度低于 70%，请逐条核对「你的答案」是否对应正确；这些题未核对前不允许直接入库`);
   }
   if (d.same_paper && d.same_paper.same === false) {
     parts.push(`同卷校验结果存疑（${d.same_paper.reason || '无法确定是否同一份卷'}），请人工核对试卷与答题卡是否一致`);
@@ -1258,6 +1295,24 @@ bindPaperDrop();
 bindSheetDrop();
 
 let _mistakeRows = [];
+// 错因大类只认这 4 个枚举；模型给出枚举外的值，后端会收敛成「未分类」，
+// 这里必须给它一个可见、可选的项，否则 <select> 会默认落到「计算错误」上，
+// 把「模型没给出可信分类」静默改成「计算错误」入库——那才是最坏的一种失真。
+const ERROR_TYPE_OPTIONS = ['计算错误', '概念不清', '审题失误', '空白'];
+
+// 「未分类」不是一种错因，而是「模型没给出可信分类、需要人看一眼」的标记。
+// 展示层统一加后缀，避免家长把它当成一个正经结论。
+// 错因置信度（后端落库字段 confidence，注意和答题卡匹配置信度是两回事）低于
+// 60 时同样标「待人工确认」——只做展示标记，不改 error_type 的值，避免污染统计。
+const ERROR_CONFIDENCE_THRESHOLD = 60;
+function errorTypeLabel(t, confidence) {
+  if (!t) return '';
+  const base = t === '未分类' ? '未分类' : t;
+  const low = (typeof confidence === 'number') && confidence < ERROR_CONFIDENCE_THRESHOLD;
+  if (base === '未分类' || low) return base + '（待人工确认）';
+  return base;
+}
+
 function renderMistakeTable(items) {
   const tb = $('mistake-table').querySelector('tbody');
   tb.innerHTML = items.map((m, i) => `
@@ -1267,8 +1322,9 @@ function renderMistakeTable(items) {
       <td><textarea class="autosize" data-i="${i}" data-k="question_text">${esc(m.question_text)}</textarea></td>
       <td><textarea class="autosize" data-i="${i}" data-k="student_answer">${esc(m.student_answer)}</textarea></td>
       <td><select data-i="${i}" data-k="error_type" style="width:100%">
-        ${['计算错误','概念不清','审题失误','空白'].map(t =>
-          `<option ${m.error_type===t?'selected':''}>${t}</option>`).join('')}
+        ${ERROR_TYPE_OPTIONS.map(t =>
+          `<option value="${t}" ${m.error_type===t?'selected':''}>${t}</option>`).join('')}
+        <option value="未分类" ${!ERROR_TYPE_OPTIONS.includes(m.error_type)?'selected':''}>未分类（待人工确认）</option>
       </select></td>
       <td><textarea class="autosize" data-i="${i}" data-k="knowledge_point">${esc(m.knowledge_point)}</textarea></td>
       <td><textarea class="autosize" data-i="${i}" data-k="correct_answer">${esc(m.correct_answer)}</textarea></td>
@@ -1412,8 +1468,13 @@ $('mistake-save').addEventListener('click', async () => {
   if (!subject) return alert('请填科目');
   // 只提交勾选的行（保留原始行下标 i，与 data-i 对应）
   const items = [];
+  const lowNo = [];   // 作答匹配置信度低于阈值的题号：入库前必须让用户确认核对过
   for (let i = 0; i < _mistakeRows.length; i++) {
     if (!getChecked(i)) continue;
+    const conf = _mistakeRows[i] ? _mistakeRows[i].confidence : null;
+    if (typeof conf === 'number' && conf < 70) {
+      lowNo.push(String(getInput(i, 'question_no') || '?'));
+    }
     items.push({
       question_no: getInput(i, 'question_no'),
       question_text: getInput(i, 'question_text'),
@@ -1422,12 +1483,26 @@ $('mistake-save').addEventListener('click', async () => {
       knowledge_point: getInput(i, 'knowledge_point'),
       correct_answer: getInput(i, 'correct_answer'),
       solution: getInput(i, 'solution'),
+      confidence: (typeof conf === 'number') ? conf : null,   // 后端据此拦低置信入库
+      evidence: _mistakeRows[i].evidence || '',               // 模型判断依据（可空）
+      error_confidence: (typeof _mistakeRows[i].error_confidence === 'number') ? _mistakeRows[i].error_confidence : null,  // 错因分类置信度（可空）
       question_image: _mistakeRows[i].question_image || '',  // 题目原图（后端按 bbox 裁好的）
     });
   }
   if (!items.length) return alert('请至少勾选一道错题入库');
+  // 低置信度结果不许静默入库：题号对得上不代表答案接对了，必须先核对再确认
+  let lowAck = false;
+  if (lowNo.length) {
+    lowAck = confirm(`有 ${lowNo.length} 道题的作答匹配置信度低于 70%（第 ${lowNo.slice(0, 8).join('、')} 题）。
+  
+  请先在表格里核对「你的答案」是否对应正确，确认无误再入库。
+  
+  确定已经逐条核对过、仍然入库吗？`);
+    if (!lowAck) return;
+  }
   try {
     const payload = { subject, items };
+    if (lowAck) payload.low_confidence_ack = true;
     if (isNew) payload.exam_name = exam_name; else payload.exam_id = exam_id;
     const d = await postJSON('/api/mistakes/confirm', payload);
     alert('已入库 ' + d.saved + ' 道错题');
@@ -1465,7 +1540,7 @@ async function loadMistakeList() {
             <td class="check-cell"><input type="checkbox" data-k="list-check" data-i="${i}" checked></td>
             <td>${esc(m.subject)}</td><td>${esc(m.question_no)}</td>
             <td title="${esc(m.question_text)}">${esc((m.question_text || '').slice(0, 40))}${(m.question_text || '').length > 40 ? '…' : ''}</td>
-            <td>${esc(m.error_type)}</td><td>${esc(m.knowledge_point)}</td>
+            <td>${esc(errorTypeLabel(m.error_type, m.confidence))}</td><td>${esc(m.knowledge_point)}</td>
             <td>
               <button class="ghost" onclick="openMistakeDetail(${m.id})">详情</button>
               <button class="ghost" onclick="delMistake(${m.id})">删</button>
@@ -1558,7 +1633,7 @@ async function exportMistakePDF() {
         <div class="mq-card">
           <div class="mq-head"><b>第 ${esc(m.question_no || '—')} 题</b><span class="mq-tag">${esc(m.subject || '')}</span></div>
           ${img ? `<div class="mq-img"><img src="${img}" alt="原题"></div>` : ''}
-          ${block('错因', m.error_type)}
+          ${block('错因', errorTypeLabel(m.error_type, m.confidence))}
           ${block('知识点', m.knowledge_point)}
           ${block('题目', m.question_text)}
           ${block('你的答案', m.student_answer)}
@@ -1643,7 +1718,7 @@ window.openMistakeDetail = function (id) {
   const head = [m.subject, m.question_no ? '第 ' + m.question_no + ' 题' : ''].filter(Boolean).join(' · ');
   $('detail-title').textContent = head || '错题详情';
   const tags = [];
-  if (m.error_type) tags.push(`<span class="detail-tag warn">错因：${esc(m.error_type)}</span>`);
+  if (m.error_type) tags.push(`<span class="detail-tag warn">错因：${esc(errorTypeLabel(m.error_type, m.confidence))}</span>`);
   if (m.knowledge_point) tags.push(`<span class="detail-tag info">知识点：${esc(m.knowledge_point)}</span>`);
   $('detail-tags').innerHTML = tags.join('');
 
@@ -1655,6 +1730,7 @@ window.openMistakeDetail = function (id) {
         <div>${detailBlock('正确答案', m.correct_answer, 'right')}</div>
       </div>
     </div>
+    ${m.evidence ? `<div class="detail-sec">${detailBlock('判断依据', m.evidence, 'plain')}</div>` : ''}
     <div class="detail-sec">${solutionBlock(m)}</div>`;
 
   // 题目原图带 token 拉取（img 标签带不了 Authorization header），点开看大图
@@ -1773,7 +1849,7 @@ async function openWeakDetail(kp, displayName) {
         <div class="qi-main">
           <div class="qi-head">
             <b>${m.question_no ? '第 ' + esc(m.question_no) + ' 题' : '错题'}</b>
-            ${m.error_type ? `<span class="qi-subject">错因：${esc(m.error_type)}</span>` : ''}
+            ${m.error_type ? `<span class="qi-subject">错因：${esc(errorTypeLabel(m.error_type, m.confidence))}</span>` : ''}
           </div>
           <div class="qi-text">${esc(m.question_text || '（题目未记录）')}</div>
         </div>
@@ -1829,7 +1905,7 @@ async function loadReview() {
           <span class="rv-no">${m.question_no ? '第 ' + esc(m.question_no) + ' 题' : '错题 ' + (i + 1)}</span>
           ${m.subject ? `<span class="rv-tag">${esc(m.subject)}</span>` : ''}
           ${m.knowledge_point ? `<span class="rv-tag">${esc(m.knowledge_point)}</span>` : ''}
-          ${m.error_type ? `<span class="rv-tag">错因：${esc(m.error_type)}</span>` : ''}
+          ${m.error_type ? `<span class="rv-tag">错因：${esc(errorTypeLabel(m.error_type, m.confidence))}</span>` : ''}
         </div>
         <div class="rv-qtext">${esc(m.question_text || '（题目未记录）')}</div>
         ${hasAns ? `

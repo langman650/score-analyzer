@@ -1,0 +1,5 @@
+{"question_no": "1", "question_text": "3+5*2", "student_answer": "13", "gold_is_wrong": false, "gold_error_type": ""}
+{"question_no": "2", "question_text": "3+5*2", "student_answer": "10", "gold_is_wrong": true, "gold_error_type": "计算错误"}
+{"question_no": "3", "question_text": "(8-3)×2", "student_answer": "6", "gold_is_wrong": true, "gold_error_type": "计算错误"}
+{"question_no": "4", "question_text": "1/3", "student_answer": "0.33", "gold_is_wrong": false, "gold_error_type": ""}
+{"question_no": "5", "question_text": "7-2", "student_answer": "9", "gold_is_wrong": true, "gold_error_type": "计算错误"}

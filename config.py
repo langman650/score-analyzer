@@ -255,6 +255,21 @@ REVIEW_MAX_BOX = len(REVIEW_INTERVALS) - 1
 RED_LINE_SCORE_RATE = 50.0              # 得分率 < 50% 触发红色警戒线（%）
 RED_LINE_RANK = 50                      # 名次跌出前 N 名触发红色警戒线
 
+# ---- 数据连续性：环比跳变检测（红线是绝对阈值，这里管「和历史趋势对不上」）----
+# 只跟上一场**不同日期**的考试比，同日多场不判跳变（避免同一天两条记录互相误报）。
+CURVE_JUMP_SCORE_RATE = 20.0            # 得分率环比变化 ≥ 20 个百分点 → 标「异常跳变」
+CURVE_JUMP_RANK = 30                    # 名次环比变化 ≥ 30 名 → 标「异常跳变」
+
+# ---- 写入侧防抖 ----
+EXTRACT_MIN_INTERVAL_SECONDS = 3        # 同用户识别请求最小间隔（防连点、防重复上传）
+IDEMPOTENT_TTL_SECONDS = 120            # 保存接口幂等窗口（同 request_id 窗口内只写一次）
+MATCH_LOW_CONFIDENCE = 70               # 答题卡匹配置信度低于此值视为「需人工核对」
+
+# ---- 错因置信度（与上面的答题卡匹配置信度 MATCH_LOW_CONFIDENCE 是两回事，别混）----
+# 模型对「error_type 分类」的把握：低于此值前端标「待人工确认」，只做展示标记，
+# 不改 error_type 的值，避免污染错因统计。
+ERROR_CONFIDENCE_THRESHOLD = 60         # 错因分类置信度低于此值 → 标「待人工确认」
+
 
 # ============================ 校验 / 自检 ============================
 

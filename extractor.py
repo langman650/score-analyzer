@@ -14,6 +14,7 @@
 
 返回统一结构：{"ok": bool, "items": [...], "raw": "<模型原始文本>", "error": str}
 """
+import ast
 import base64
 import json
 import re
@@ -488,6 +489,8 @@ def judge_questions(questions: list[dict]) -> list[dict]:
             "solution": judge["solution"],
             "confidence": q.get("confidence"),
             "bbox": q.get("bbox"),
+            "evidence": judge.get("evidence", ""),
+            "error_confidence": judge.get("confidence"),
         })
     return items
 
@@ -538,6 +541,132 @@ def match_questions(questions: list[dict], sheet_path: str) -> dict:
     return {"ok": True, "matches": matches, "raw": raw}
 
 
+# 四则运算的运算符映射：中文 × ÷ 归一化到 * /。
+_ARITH_OPS = {"+", "-", "*", "/", "×", "÷"}
+
+# 允许出现在纯算式里的字符（去题号前缀用）：数字、小数点、四则运算符、括号、空白。
+_ARITH_ALLOWED_CHARS = set("0123456789.+-*/×÷() ")
+
+
+def _strip_question_no(s: str) -> str:
+    """剥掉题目前缀的「题号 3：」「3.」「第3题」这类记号，只留可能含算式的部分。
+
+    只做保守的正则剥离：剥不掉就原样返回，绝不硬删内容（删错了会导致把应用题的
+    前半句当算式误判）。返回处理后的字符串。
+    """
+    s = (s or "").strip()
+    # 形如「3、」「3.」「3．」「3:」「3：」等前缀。关键：点号后面必须不是数字
+    # （否则会把「0.1+0.2」这种以小数开头的算式误当题号剥成「1+0.2」）。
+    s = re.sub(r"^\s*(?:题号\s*)?\d+\s*[、:：]\s*", "", s)
+    s = re.sub(r"^\s*(?:题号\s*)?\d+\s*[.．](?!\d)\s*", "", s)
+    s = re.sub(r"^\s*第\s*\d+\s*题\s*[:：]?\s*", "", s)
+    s = re.sub(r"^\s*题号\s*\d+\s*[:：]\s*", "", s)
+    return s.strip()
+
+
+def _safe_eval_arith(expr: str) -> float | None:
+    """用 ast 白名单安全求值一个纯算术表达式，禁止 eval。
+
+    只允许 Expression / Constant / BinOp / UnaryOp 节点；BinOp 只允许 + - * /，
+    UnaryOp 只允许正负号。任何其它节点（函数调用、变量名、比较、幂等）直接返回
+    None，表示「这不是我该碰的纯算式」。除数为 0 也返回 None（不接这个题）。
+    """
+    try:
+        tree = ast.parse(expr, mode="eval")
+    except SyntaxError:
+        return None
+
+    def _walk(node) -> float | None:
+        if isinstance(node, ast.Expression):
+            return _walk(node.body)
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+                return float(node.value)
+            return None
+        if isinstance(node, ast.BinOp):
+            left = _walk(node.left)
+            right = _walk(node.right)
+            if left is None or right is None:
+                return None
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Sub):
+                return left - right
+            if isinstance(node.op, ast.Mult):
+                return left * right
+            if isinstance(node.op, ast.Div):
+                if right == 0:
+                    return None
+                return left / right
+            return None
+        if isinstance(node, ast.UnaryOp):
+            operand = _walk(node.operand)
+            if operand is None:
+                return None
+            if isinstance(node.op, ast.UAdd):
+                return operand
+            if isinstance(node.op, ast.USub):
+                return -operand
+            return None
+        return None
+
+    return _walk(tree)
+
+
+def _format_number(v: float) -> str:
+    """把求值结果转成字符串：整数不带小数点，小数保留合理位数。"""
+    if v == int(v) and abs(v) < 1e15:
+        return str(int(v))
+    # 浮点误差处理：0.1+0.2 之类，先按足够精度 round
+    r = round(v, 12)
+    if r == int(r):
+        return str(int(r))
+    return f"{r:.12g}"
+
+
+def _try_arithmetic(question_text: str, student_answer: str):
+    """纯算式题直接算标准答案比对，判对错和「计算错误」，不调模型。
+
+    只认整数 / 小数的四则运算 + 括号（含中文 × ÷）。题目去掉题号前缀后整体能解析成
+    一个算术表达式才短路；分数、百分数、带单位、未知数、应用题、比较大小、选择题
+    一律返回 None（退回模型）。
+
+    返回 dict（{"is_wrong","error_type","correct_answer","solution"}）表示成功短路；
+    返回 None 表示「不是纯算式 / 算不出 / 不接」，交给 _judge_wrong 走模型。
+    """
+    q = (question_text or "").strip()
+    a = (student_answer or "").strip()
+    if not q or not a:
+        return None
+    # 学生答案若是「没算完的式子」如 3+5*2，也允许求值
+    q_expr = _strip_question_no(q)
+    if not q_expr:
+        return None
+    # 只认纯算式字符；混入字母（未知数 x）、汉字（应用题）、% 等一律退回模型
+    if not set(q_expr) <= _ARITH_ALLOWED_CHARS:
+        return None
+    if not set(a) <= _ARITH_ALLOWED_CHARS:
+        return None
+    # 归一化中文乘除号
+    q_norm = q_expr.replace("×", "*").replace("÷", "/")
+    a_norm = a.replace("×", "*").replace("÷", "/")
+    std = _safe_eval_arith(q_norm)
+    stu = _safe_eval_arith(a_norm)
+    if std is None or stu is None:
+        return None
+    # 比对容差：整数 / 有限小数用浮点误差级 1e-9；除不尽的循环小数（如 1/3）学生
+    # 只能写近似值（0.33），放宽到两位小数 0.01 判对——判错一个「只差在无限小数
+    # 精度」的题比判对更伤人，这里选择对循环小数宽容。
+    if abs(std - stu) <= 1e-9:
+        return {"is_wrong": False, "error_type": "",
+                "correct_answer": "", "solution": ""}
+    if abs(std - round(std, 6)) > 1e-9 and abs(std - stu) <= 0.01:
+        return {"is_wrong": False, "error_type": "",
+                "correct_answer": "", "solution": ""}
+    return {"is_wrong": True, "error_type": "计算错误",
+            "correct_answer": _format_number(std), "solution": ""}
+
+
 def _judge_wrong(question: str, student_answer: str = "",
                  knowledge_point: str = "") -> dict | None:
     """用纯文本模型判断一道题学生是否做错（判对错拆分，见 extract_mistakes 两步方案）。
@@ -545,6 +674,18 @@ def _judge_wrong(question: str, student_answer: str = "",
     返回 {"is_wrong":bool, "error_type","correct_answer","solution"}；调用失败或解析失败
     返回 None（调用方降级为「不纳入错题」，避免误报）。
     """
+    # 空白短路：学生完全没写答案时，直接判「空白」，不调模型。
+    # 「空白」在提示词里本就定义为「做错」，所以 is_wrong=True 是正确语义；
+    # 这一步既省一次模型调用，结果又 100% 确定（模型对空白偶尔还会犹豫、给错分类）。
+    _blank = (student_answer or "").strip()
+    if not _blank or _blank in ("（空白）", "(空白)", "空白"):
+        return {"is_wrong": True, "error_type": "空白",
+                "correct_answer": "", "solution": ""}
+    # 计算题短路：纯四则运算题直接算出标准答案比对，判对错和「计算错误」，
+    # 不调模型。不是纯算式 / 算不出时返回 None，退回下面的模型判断。
+    arith = _try_arithmetic(question, student_answer)
+    if arith is not None:
+        return arith
     prompt = JUDGE_PROMPT_TMPL.format(
         question=(question or "").strip() or "（无题目原文）",
         student_answer=(student_answer or "").strip() or "（空白）",
@@ -596,11 +737,23 @@ def _judge_wrong(question: str, student_answer: str = "",
     is_wrong = parsed.get("is_wrong")
     if not isinstance(is_wrong, bool):
         return None
+    # evidence / confidence 是「复核依据 + 分类把握」的补充字段，解析失败不影响
+    # 原有四字段的语义：evidence 拿不到就置空、confidence 拿不到就 None（表示未知）。
+    evidence = str(parsed.get("evidence", "") or "").strip()
+    confidence = None
+    try:
+        c = parsed.get("confidence")
+        if c not in (None, ""):
+            confidence = max(0, min(100, int(float(c))))
+    except (TypeError, ValueError):
+        confidence = None
     return {
         "is_wrong": is_wrong,
-        "error_type": str(parsed.get("error_type", "")).strip(),
+        "error_type": _normalize_error_type(str(parsed.get("error_type", ""))),
         "correct_answer": str(parsed.get("correct_answer", "")).strip(),
         "solution": str(parsed.get("solution", "")).strip(),
+        "evidence": evidence,
+        "confidence": confidence,
     }
 
 
@@ -811,7 +964,13 @@ SCORE_PROMPT = """你是成绩单识别助手。请识别这张成绩表照片�
    名次 rank 是「这个学生这次考试的总名次」，不是每科各一个名次；一张表里同一个人的
    名次只出现一次。
 9. 【总分不是科目】「总分」「合计」这一列/这一行是各科加总，不是科目，**不要**把总分
-   当成一个 subject 提取进来。只提取语文/数学/英语/物理等真实科目。"""
+   当成一个 subject 提取进来。只提取语文/数学/英语/物理等真实科目。
+10. 【考试名必须守规矩】exam_name 只能来自照片上**真实印着的卷头标题**（如「XX中学2026学年
+   第一学期期中考试」「九年级数学第一次月考」），照抄，不改写、不精简、不补全、不翻译。
+   照片里**没有**清晰可辨的卷头标题，或标题被遮挡、反光、模糊到认不出字时，exam_name 必须
+   是空字符串 ""——绝对不要推测、不要根据科目/日期/上下文编一个、不要写成「未知考试」
+   「考试」「未识别」这类占位词、也不要沿用上一张照片里的考试名。
+   宁可为空让家长补填，也不能给出一个假名称。"""
 
 
 def _clean_exam_date(s: str) -> str:
@@ -831,6 +990,40 @@ def _clean_exam_date(s: str) -> str:
     if not (1 <= mo <= 12 and 1 <= d <= 31):
         return ""
     return f"{y:04d}-{mo:02d}-{d:02d}"
+
+
+# 模型「编名称」时最爱用的占位词：整串等于这些值就当作「没抄到」，一律置空。
+_EXAM_NAME_PLACEHOLDERS = {
+    "未知", "未知考试", "未识别", "未识别考试", "无法识别", "无法识别考试",
+    "不识", "不清楚", "不确定", "无", "无标题", "没有标题", "标题不清晰",
+    "考试", "考试名称", "示例", "示例考试", "未填写", "未填", "未知名称",
+    "图片中的考试", "照片中的考试", "该考试", "本次考试", "（未识别）", "(未识别)",
+}
+# 只要整串里出现这些词，说明模型在「描述自己看不清」，而不是在抄卷面文字。
+_EXAM_NAME_BAD_MARKERS = ("无法识别", "看不清", "未识别", "不知道", "不确定", "推测", "猜测")
+
+
+def _clean_exam_name(s: str) -> str:
+    """考试名的第二道闸：抄不到就空着，绝不接受模型编的占位词。
+
+    prompt 第 10 条已经要求「没有清晰卷头标题就返回空字符串」，但小模型仍会
+    编一个「未知考试」「考试」之类的值糊上来——这类值非空，能通过「名称非空才
+    允许保存」的校验，于是假名称就这样悄悄入库、把成绩挂到一场不存在的考试上。
+    这里只做保守清洗：去掉包裹符号；整串是占位词、或含「看不清/无法识别」这类
+    自述，一律返回 ""。返回空串由前端提示家长照抄卷头补填。
+    """
+    s = (s or "").strip()
+    if not s:
+        return ""
+    s = s.strip("「」『』\"'“”‘’《》〈〉【】[]()（） \t")
+    if not s:
+        return ""
+    if s in _EXAM_NAME_PLACEHOLDERS:
+        return ""
+    for bad in _EXAM_NAME_BAD_MARKERS:
+        if bad in s:
+            return ""
+    return s[:40]
 
 
 def extract_scores(image_path: str) -> dict:
@@ -878,9 +1071,39 @@ def extract_scores(image_path: str) -> dict:
             continue  # 单条脏数据跳过，不整张表失败
     if not scores:
         return {"ok": False, "raw": raw, "error": "未提取到有效成绩行"}
-    return {"ok": True, "exam_name": str(parsed.get("exam_name", "")).strip(),
+    return {"ok": True, "exam_name": _clean_exam_name(str(parsed.get("exam_name", ""))),
             "exam_date": _clean_exam_date(str(parsed.get("exam_date", ""))),
             "scores": scores, "raw": raw}
+
+
+# ---------------------------------------------------------------- 错因归类
+# 错因大类白名单：模型给枚举外的值一律降级为「未分类」，绝不让它自创分类落库。
+ERROR_TYPES = ("计算错误", "概念不清", "审题失误", "空白")
+ERROR_TYPE_UNKNOWN = "未分类"
+# 只收「明确等价」的同义说法，不做语义猜测（「粗心」可能是算错也可能是漏条件，不映射）。
+_ERROR_TYPE_ALIASES = {
+    "计算失误": "计算错误", "算错": "计算错误", "运算错误": "计算错误",
+    "概念错误": "概念不清", "概念不明": "概念不清",
+    "审题错误": "审题失误", "审题不清": "审题失误",
+    "未作答": "空白", "没写": "空白", "留空": "空白",
+}
+
+
+def _normalize_error_type(s: str) -> str:
+    """把模型给的错因收敛到 4 个枚举里，收敛不了就标「未分类」。
+
+    提示词已限定「四选一」，但模型时不时自创「思路错误」「习惯问题」这类分类。
+    直接落库会让「按错因统计 / 按错因推练习」全部失真，所以这里做白名单校验：
+    不在枚举内、也没有明确同义词的，一律标「未分类」，由前端呈现为「待人工确认」，
+    不当作定论展示给家长。
+    """
+    s = (s or "").strip()
+    if s in ERROR_TYPES:
+        return s
+    mapped = _ERROR_TYPE_ALIASES.get(s)
+    if mapped:
+        return mapped
+    return ERROR_TYPE_UNKNOWN
 
 
 # ---------------------------------------------------------------- 错题提取
@@ -922,7 +1145,7 @@ JUDGE_PROMPT_TMPL = """你是一位严谨的批卷老师。下面是一道题，
 {knowledge_point}
 
 请严格输出如下 JSON（只输出 JSON，不要任何额外文字）：
-{{"is_wrong": true 或 false, "error_type": "计算错误 / 概念不清 / 审题失误 / 空白 四选一", "correct_answer": "正确答案", "solution": "关键步骤（最多4步，分号隔开，不换行）"}}
+{{"is_wrong": true 或 false, "error_type": "计算错误 / 概念不清 / 审题失误 / 空白 四选一", "correct_answer": "正确答案", "solution": "关键步骤（最多4步，分号隔开，不换行）", "evidence": "判断依据：引用题目原文片段或一句话说明，没有把握就返回空字符串，禁止编造", "confidence": 0 到 100 的整数，表示你对 error_type 这个分类的把握程度}}
 
 判断规则：
 1. is_wrong 表示「学生是否做错了」。学生答案正确则 false，错误则 true。
@@ -931,7 +1154,11 @@ JUDGE_PROMPT_TMPL = """你是一位严谨的批卷老师。下面是一道题，
 2. 空白（学生完全没写）算做错，is_wrong=true，error_type=空白。
 3. error_type 仅在 is_wrong=true 时需要准确，is_wrong=false 时给空字符串即可。
 4. correct_answer 和 solution 仅在 is_wrong=true 时需要，is_wrong=false 时给空字符串。
-5. solution 务必精简：只写关键公式和结论，最多4步，用①②③编号、分号隔开，绝对不要换行。"""
+5. solution 务必精简：只写关键公式和结论，最多4步，用①②③编号、分号隔开，绝对不要换行。
+6. evidence 是「你为什么这么判」的依据：能引用题目原文就引用，否则一句话说明；
+   拿不准就返回空字符串，绝不要编造理由。
+7. confidence 是 0~100 整数，表示你对 error_type 分类的把握；拿不准就给低分，
+   宁可低分暴露不确定，也不要虚报高分。"""
 
 
 def _parse_bbox(v) -> list[int] | None:
