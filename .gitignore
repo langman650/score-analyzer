@@ -10,6 +10,7 @@
 *.sqlite3
 data/
 uploads/
+eval_runs/
 
 # ---- 管理员初始凭据（绝不入库）----
 *credentials*.txt

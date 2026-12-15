@@ -1541,6 +1541,248 @@ def set_settings(payload: dict, request: Request):
 app.mount("/static", StaticFiles(directory=config.BASE / "static"), name="static")
 
 
+# ---------------------------------------------------------------- ToB 多租户（教培机构）
+# 机构=租户。所有机构/班级数据访问都必须先过成员校验，跨机构一律 403。
+# 角色：owner(创建者) / admin(管理员) / teacher(老师)。
+#   - owner/admin：管成员、管班级（_require_org_manager）
+#   - 全体成员：看班级/学生/看板、录错题/成绩（_require_org_member）
+
+
+def _require_org_member(user: dict, org_id: int) -> dict:
+    """校验当前用户是机构成员，否则 403。返回成员记录（含 role）。"""
+    member = db.get_org_member(org_id, user["id"])
+    if not member:
+        _err(403, "你不是该机构成员，无权访问")
+    return member
+
+
+def _require_org_manager(user: dict, org_id: int) -> dict:
+    """校验当前用户是机构 owner/admin，否则 403。"""
+    member = _require_org_member(user, org_id)
+    if member["role"] not in (db.ROLE_OWNER, db.ROLE_ADMIN):
+        _err(403, "仅机构管理员可执行此操作")
+    return member
+
+
+def _require_class_member(user: dict, class_id: int):
+    """取班级 + 校验当前用户是该班级所属机构成员。返回 (class, member)。"""
+    cls = db.get_class(class_id)
+    if not cls:
+        _err(404, "班级不存在")
+    member = _require_org_member(user, cls["org_id"])
+    return cls, member
+
+
+@app.post("/api/orgs")
+def create_org_api(payload: dict, request: Request):
+    """创建机构（任意登录用户），创建者自动成为 owner。"""
+    user = _bearer(request)
+    name = (payload.get("name") or "").strip()
+    if not name:
+        _err(400, "机构名称不能为空")
+    if len(name) > 40:
+        _err(400, "机构名称最长 40 个字符")
+    org_id = db.create_org(user["id"], name)
+    if org_id is None:
+        _err(500, "创建机构失败")
+    return {"ok": True, "org_id": org_id}
+
+
+@app.get("/api/orgs")
+def list_orgs_api(request: Request):
+    """当前用户加入的机构列表（含角色）。"""
+    user = _bearer(request)
+    return {"orgs": db.list_orgs_for_user(user["id"])}
+
+
+@app.get("/api/orgs/{org_id}")
+def get_org_api(org_id: int, request: Request):
+    user = _bearer(request)
+    _require_org_member(user, org_id)
+    org = db.get_org(org_id)
+    return {"org": org}
+
+
+@app.get("/api/orgs/{org_id}/members")
+def list_org_members_api(org_id: int, request: Request):
+    user = _bearer(request)
+    _require_org_member(user, org_id)
+    return {"members": db.list_org_members(org_id)}
+
+
+@app.post("/api/orgs/{org_id}/members")
+def add_org_member_api(org_id: int, payload: dict, request: Request):
+    """通过手机号加成员（owner/admin）。"""
+    user = _bearer(request)
+    _require_org_manager(user, org_id)
+    phone = (payload.get("phone") or "").strip()
+    if not phone:
+        _err(400, "手机号不能为空")
+    target = db.get_user_by_phone(phone)
+    if not target:
+        _err(404, "该手机号未注册，请先注册账号")
+    if not db.add_org_member(org_id, target["id"], payload.get("role") or db.ROLE_TEACHER):
+        _err(409, "该用户已是机构成员")
+    return {"ok": True, "user_id": target["id"]}
+
+
+@app.post("/api/orgs/{org_id}/members/role")
+def update_org_member_role_api(org_id: int, payload: dict, request: Request):
+    """改成员角色（owner/admin）。owner 不可被改，也不能把别人改成 owner。"""
+    user = _bearer(request)
+    _require_org_manager(user, org_id)
+    member_id = payload.get("user_id")
+    if member_id is None:
+        _err(400, "缺 user_id")
+    if not db.update_org_member_role(org_id, int(member_id), payload.get("role")):
+        _err(400, "无法修改该成员角色（owner 不可改，或成员不存在）")
+    return {"ok": True}
+
+
+@app.post("/api/orgs/{org_id}/members/remove")
+def remove_org_member_api(org_id: int, payload: dict, request: Request):
+    """移除成员（owner/admin）。owner 不可移除。"""
+    user = _bearer(request)
+    _require_org_manager(user, org_id)
+    member_id = payload.get("user_id")
+    if member_id is None:
+        _err(400, "缺 user_id")
+    if not db.remove_org_member(org_id, int(member_id)):
+        _err(400, "无法移除该成员（owner 不可移除，或成员不存在）")
+    return {"ok": True}
+
+
+@app.post("/api/orgs/{org_id}/classes")
+def create_class_api(org_id: int, payload: dict, request: Request):
+    """建班级（owner/admin）。"""
+    user = _bearer(request)
+    _require_org_manager(user, org_id)
+    name = (payload.get("name") or "").strip()
+    if not name:
+        _err(400, "班级名称不能为空")
+    if len(name) > 40:
+        _err(400, "班级名称最长 40 个字符")
+    cid = db.create_class(org_id, name)
+    return {"ok": True, "class_id": cid}
+
+
+@app.get("/api/orgs/{org_id}/classes")
+def list_classes_api(org_id: int, request: Request):
+    """班级列表（全体成员）。"""
+    user = _bearer(request)
+    _require_org_member(user, org_id)
+    return {"classes": db.list_classes(org_id)}
+
+
+@app.post("/api/orgs/{org_id}/students")
+def create_org_student_api(org_id: int, payload: dict, request: Request):
+    """机构加学生（全体成员，方便老师录学生）。"""
+    user = _bearer(request)
+    _require_org_member(user, org_id)
+    name = (payload.get("name") or "").strip()
+    if not name:
+        _err(400, "学生姓名不能为空")
+    if len(name) > 20:
+        _err(400, "学生姓名最长 20 个字符")
+    sid = db.create_org_student(org_id, name, payload.get("phone") or "")
+    return {"ok": True, "org_student_id": sid}
+
+
+@app.get("/api/orgs/{org_id}/students")
+def list_org_students_api(org_id: int, request: Request):
+    """机构学生池列表（全体成员）。"""
+    user = _bearer(request)
+    _require_org_member(user, org_id)
+    return {"students": db.list_org_students(org_id)}
+
+
+@app.post("/api/classes/{class_id}/students")
+def add_class_student_api(class_id: int, payload: dict, request: Request):
+    """学生入班（全体成员）。"""
+    user = _bearer(request)
+    _require_class_member(user, class_id)
+    sid = payload.get("org_student_id")
+    if sid is None:
+        _err(400, "缺 org_student_id")
+    if not db.add_student_to_class(class_id, int(sid)):
+        _err(400, "入班失败（学生不属于本机构、已入班或班级不存在）")
+    return {"ok": True}
+
+
+@app.get("/api/classes/{class_id}/students")
+def list_class_students_api(class_id: int, request: Request):
+    """班级学生列表（全体成员）。"""
+    user = _bearer(request)
+    _require_class_member(user, class_id)
+    return {"students": db.list_class_students(class_id)}
+
+
+@app.post("/api/classes/{class_id}/students/remove")
+def remove_class_student_api(class_id: int, payload: dict, request: Request):
+    """移除班级学生（owner/admin）。"""
+    user = _bearer(request)
+    cls, _ = _require_class_member(user, class_id)
+    _require_org_manager(user, cls["org_id"])
+    sid = payload.get("org_student_id")
+    if sid is None:
+        _err(400, "缺 org_student_id")
+    db.remove_student_from_class(class_id, int(sid))
+    return {"ok": True}
+
+
+@app.get("/api/classes/{class_id}/dashboard")
+def class_dashboard_api(class_id: int, request: Request):
+    """班级看板：学生数 + 错因分布 + 薄弱点 TOP10 + 成绩分布（全体成员）。"""
+    user = _bearer(request)
+    _require_class_member(user, class_id)
+    return db.get_class_dashboard(class_id)
+
+
+@app.post("/api/classes/{class_id}/students/{org_student_id}/mistakes")
+def add_org_mistake_api(class_id: int, org_student_id: int, payload: dict, request: Request):
+    """给班级学生录一条错题（全体成员）。"""
+    user = _bearer(request)
+    cls, _ = _require_class_member(user, class_id)
+    subject = (payload.get("subject") or "").strip()
+    if not subject:
+        _err(400, "科目不能为空")
+    error_type = (payload.get("error_type") or "").strip()
+    if error_type not in ("计算错误", "概念不清", "审题失误", "空白"):
+        _err(400, "错因必须是：计算错误/概念不清/审题失误/空白")
+    mid = db.add_org_mistake(cls["org_id"], class_id, org_student_id, subject, payload)
+    if mid is None:
+        _err(400, "录入失败（学生不属于本机构或未入该班）")
+    return {"ok": True, "mistake_id": mid}
+
+
+@app.post("/api/classes/{class_id}/students/{org_student_id}/scores")
+def add_org_score_api(class_id: int, org_student_id: int, payload: dict, request: Request):
+    """给班级学生录一科成绩（全体成员）。"""
+    user = _bearer(request)
+    cls, _ = _require_class_member(user, class_id)
+    subject = (payload.get("subject") or "").strip()
+    if not subject:
+        _err(400, "科目不能为空")
+    try:
+        score = float(payload.get("score"))
+        full_score = float(payload.get("full_score"))
+    except (TypeError, ValueError):
+        _err(400, "分数必须是数字")
+    if full_score <= 0:
+        _err(400, "满分必须大于 0")
+    if score < 0 or score > full_score:
+        _err(400, "分数必须在 0 到满分之间")
+    sid = db.add_org_score(cls["org_id"], class_id, org_student_id, subject, score, full_score)
+    if sid is None:
+        _err(400, "录入失败（学生不属于本机构或未入该班）")
+    return {"ok": True, "score_id": sid}
+
+
+@app.get("/tob")
+def tob_page():
+    return FileResponse(config.BASE / "static" / "tob.html")
+
+
 @app.get("/")
 def index():
     return FileResponse(config.BASE / "static" / "index.html")

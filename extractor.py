@@ -668,11 +668,14 @@ def _try_arithmetic(question_text: str, student_answer: str):
 
 
 def _judge_wrong(question: str, student_answer: str = "",
-                 knowledge_point: str = "") -> dict | None:
+                 knowledge_point: str = "", seed: int | None = None) -> dict | None:
     """用纯文本模型判断一道题学生是否做错（判对错拆分，见 extract_mistakes 两步方案）。
 
     返回 {"is_wrong":bool, "error_type","correct_answer","solution"}；调用失败或解析失败
     返回 None（调用方降级为「不纳入错题」，避免误报）。
+
+    seed 仅在显式传入时透传给模型（双跑回归固定随机性用）；默认 None 时请求体不带
+    seed 字段，保持线上原有行为不变。temperature 已固定为 0。
     """
     # 空白短路：学生完全没写答案时，直接判「空白」，不调模型。
     # 「空白」在提示词里本就定义为「做错」，所以 is_wrong=True 是正确语义；
@@ -698,6 +701,8 @@ def _judge_wrong(question: str, student_answer: str = "",
             "temperature": 0,
             "max_tokens": 1024,
         }
+        if seed is not None:
+            payload["seed"] = seed
         req = urllib.request.Request(
             f"{config.VISION_API_BASE}/chat/completions",
             data=json.dumps(payload).encode("utf-8"),
@@ -711,11 +716,14 @@ def _judge_wrong(question: str, student_answer: str = "",
         except Exception:
             return None
     elif config.VISION_BACKEND == "ollama":
+        options = {"temperature": 0, "num_predict": 1024}
+        if seed is not None:
+            options["seed"] = seed
         payload = {
             "model": config.OLLAMA_TEXT_MODEL,
             "prompt": prompt,
             "stream": False,
-            "options": {"temperature": 0, "num_predict": 1024},
+            "options": options,
         }
         req = urllib.request.Request(
             f"{config.OLLAMA_URL}/api/generate",

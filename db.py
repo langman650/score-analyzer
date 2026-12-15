@@ -159,6 +159,96 @@ def init_db() -> None:
             UNIQUE(user_id, name)
         );
         CREATE INDEX IF NOT EXISTS idx_students_user ON students(user_id);
+
+        -- ================= ToB 多租户（教培机构/辅导班）=================
+        -- 机构 = 租户。机构内成员（老师/管理员）共享机构数据，跨机构完全隔离。
+        -- 与 C 端（一个家长一个账号管自己的孩子）互不影响，两张网络独立。
+        CREATE TABLE IF NOT EXISTS orgs (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            name          TEXT NOT NULL,                -- 机构名
+            owner_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            created_at    TEXT NOT NULL
+        );
+
+        -- 机构成员：一个用户可加入多个机构，一个机构有多个成员。
+        -- role：owner(创建者) / admin(管理员) / teacher(老师)。owner 与 orgs.owner_user_id 对应。
+        CREATE TABLE IF NOT EXISTS org_members (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            org_id     INTEGER NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+            user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            role       TEXT NOT NULL DEFAULT 'teacher',
+            created_at TEXT NOT NULL,
+            UNIQUE(org_id, user_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_org_members_org ON org_members(org_id);
+        CREATE INDEX IF NOT EXISTS idx_org_members_user ON org_members(user_id);
+
+        -- 班级：属于某机构，老师按班级管理学生。
+        CREATE TABLE IF NOT EXISTS classes (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            org_id     INTEGER NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+            name       TEXT NOT NULL,                -- 班名，如「初二数学提高班」
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_classes_org ON classes(org_id);
+
+        -- 机构学生池：机构下的学员，独立于 C 端 students（家长的孩子）。
+        CREATE TABLE IF NOT EXISTS org_students (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            org_id     INTEGER NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+            name       TEXT NOT NULL,                -- 学员姓名
+            phone      TEXT DEFAULT '',              -- 可选：家长手机号
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_org_students_org ON org_students(org_id);
+
+        -- 学生入班：机构学生与班级多对多（一个学生可同时上多个班）。
+        CREATE TABLE IF NOT EXISTS class_students (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            class_id       INTEGER NOT NULL REFERENCES classes(id) ON DELETE CASCADE,
+            org_student_id INTEGER NOT NULL REFERENCES org_students(id) ON DELETE CASCADE,
+            created_at     TEXT NOT NULL,
+            UNIQUE(class_id, org_student_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_class_students_class ON class_students(class_id);
+        CREATE INDEX IF NOT EXISTS idx_class_students_student ON class_students(org_student_id);
+
+        -- 机构错题：老师给班级学生录入的错题，独立于 C 端 mistakes（家长录的）。
+        -- 错因字段与 C 端同口径（四分类），便于未来统一导出/分析。
+        CREATE TABLE IF NOT EXISTS org_mistakes (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            org_id         INTEGER NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+            class_id       INTEGER NOT NULL REFERENCES classes(id) ON DELETE CASCADE,
+            org_student_id INTEGER NOT NULL REFERENCES org_students(id) ON DELETE CASCADE,
+            subject        TEXT NOT NULL,
+            question_no    TEXT,
+            question_text  TEXT,
+            student_answer TEXT,
+            error_type     TEXT,                -- 计算错误/概念不清/审题失误/空白/未分类
+            knowledge_point TEXT,
+            correct_answer TEXT,
+            solution       TEXT,
+            created_at     TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_org_mistakes_class ON org_mistakes(class_id);
+        CREATE INDEX IF NOT EXISTS idx_org_mistakes_student ON org_mistakes(org_student_id);
+        CREATE INDEX IF NOT EXISTS idx_org_mistakes_org ON org_mistakes(org_id);
+
+        -- 机构成绩：老师给班级学生录入的科目成绩，独立于 C 端 scores。
+        CREATE TABLE IF NOT EXISTS org_scores (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            org_id         INTEGER NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+            class_id       INTEGER NOT NULL REFERENCES classes(id) ON DELETE CASCADE,
+            org_student_id INTEGER NOT NULL REFERENCES org_students(id) ON DELETE CASCADE,
+            subject        TEXT NOT NULL,
+            score          REAL NOT NULL,
+            full_score     REAL NOT NULL,
+            score_rate     REAL NOT NULL,       -- score/full_score*100
+            created_at     TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_org_scores_class ON org_scores(class_id);
+        CREATE INDEX IF NOT EXISTS idx_org_scores_student ON org_scores(org_student_id);
+        CREATE INDEX IF NOT EXISTS idx_org_scores_org ON org_scores(org_id);
         """)
         # 老库迁移：业务表缺 user_id 列就补上（默认 0 = 无主数据）。
         # 必须在建索引之前补列，否则索引引用的 user_id 不存在。
@@ -921,7 +1011,272 @@ def migrate_legacy_data(user_id: int) -> dict:
     return out
 
 
+# ================= ToB 多租户（教培机构/辅导班）=================
+
+ROLE_OWNER = "owner"
+ROLE_ADMIN = "admin"
+ROLE_TEACHER = "teacher"
+ORG_ROLES = (ROLE_OWNER, ROLE_ADMIN, ROLE_TEACHER)
+
+
+def _valid_org_role(role: str) -> str:
+    """角色白名单收敛：非法值一律落 teacher，绝不落 owner。"""
+    role = (role or "").strip().lower()
+    return role if role in (ROLE_ADMIN, ROLE_TEACHER) else ROLE_TEACHER
+
+
+# ---- 机构 ----
+
+def create_org(owner_user_id: int, name: str) -> int | None:
+    """创建机构：建 orgs 记录 + 把创建者写进 org_members(role=owner)。重名不唯一约束。"""
+    name = (name or "").strip()
+    if not name:
+        return None
+    with _db() as c:
+        cur = c.execute("INSERT INTO orgs(name, owner_user_id, created_at) VALUES(?,?,?)",
+                        (name, owner_user_id, _now()))
+        org_id = cur.lastrowid
+        c.execute("INSERT INTO org_members(org_id, user_id, role, created_at) VALUES(?,?,?,?)",
+                  (org_id, owner_user_id, ROLE_OWNER, _now()))
+        return org_id
+
+
+def get_org(org_id: int) -> dict | None:
+    with _db() as c:
+        row = c.execute("SELECT * FROM orgs WHERE id=?", (org_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def list_orgs_for_user(user_id: int) -> list[dict]:
+    """当前用户加入的机构列表（含角色）。"""
+    with _db() as c:
+        return [dict(r) for r in c.execute(
+            "SELECT o.id, o.name, o.owner_user_id, o.created_at, m.role "
+            "FROM orgs o JOIN org_members m ON m.org_id=o.id "
+            "WHERE m.user_id=? ORDER BY o.id", (user_id,))]
+
+
+def get_org_member(org_id: int, user_id: int) -> dict | None:
+    """机构成员校验：不是该机构成员返回 None。"""
+    with _db() as c:
+        row = c.execute("SELECT * FROM org_members WHERE org_id=? AND user_id=?",
+                        (org_id, user_id)).fetchone()
+        return dict(row) if row else None
+
+
+def list_org_members(org_id: int) -> list[dict]:
+    with _db() as c:
+        return [dict(r) for r in c.execute(
+            "SELECT m.id, m.org_id, m.user_id, m.role, m.created_at, u.phone, u.nickname "
+            "FROM org_members m JOIN users u ON u.id=m.user_id "
+            "WHERE m.org_id=? ORDER BY m.id", (org_id,))]
+
+
+def add_org_member(org_id: int, user_id: int, role: str) -> bool:
+    """加成员。owner 只能由创建机构时生成，不允许手动加 owner；已存在返回 False。"""
+    if (role or "").strip().lower() == ROLE_OWNER:
+        return False
+    role = _valid_org_role(role)
+    with _db() as c:
+        try:
+            c.execute("INSERT INTO org_members(org_id, user_id, role, created_at) VALUES(?,?,?,?)",
+                      (org_id, user_id, role, _now()))
+            return True
+        except sqlite3.IntegrityError:
+            return False
+
+
+def update_org_member_role(org_id: int, user_id: int, role: str) -> bool:
+    """改成员角色。owner 不可被改、也不可把别人改成 owner。"""
+    if (role or "").strip().lower() == ROLE_OWNER:
+        return False
+    role = _valid_org_role(role)
+    with _db() as c:
+        row = c.execute("SELECT role FROM org_members WHERE org_id=? AND user_id=?",
+                        (org_id, user_id)).fetchone()
+        if not row or row["role"] == ROLE_OWNER:
+            return False
+        c.execute("UPDATE org_members SET role=? WHERE org_id=? AND user_id=?",
+                  (role, org_id, user_id))
+        return True
+
+
+def remove_org_member(org_id: int, user_id: int) -> bool:
+    """移除成员。owner 不可移除。"""
+    with _db() as c:
+        row = c.execute("SELECT role FROM org_members WHERE org_id=? AND user_id=?",
+                        (org_id, user_id)).fetchone()
+        if not row or row["role"] == ROLE_OWNER:
+            return False
+        cur = c.execute("DELETE FROM org_members WHERE org_id=? AND user_id=?",
+                        (org_id, user_id))
+        return cur.rowcount > 0
+
+
+# ---- 班级 ----
+
+def create_class(org_id: int, name: str) -> int | None:
+    name = (name or "").strip()
+    if not name:
+        return None
+    with _db() as c:
+        cur = c.execute("INSERT INTO classes(org_id, name, created_at) VALUES(?,?,?)",
+                        (org_id, name, _now()))
+        return cur.lastrowid
+
+
+def list_classes(org_id: int) -> list[dict]:
+    with _db() as c:
+        return [dict(r) for r in c.execute(
+            "SELECT * FROM classes WHERE org_id=? ORDER BY id", (org_id,))]
+
+
+def get_class(class_id: int) -> dict | None:
+    """取班级（含 org_id，路由层据此做跨机构校验）。"""
+    with _db() as c:
+        row = c.execute("SELECT * FROM classes WHERE id=?", (class_id,)).fetchone()
+        return dict(row) if row else None
+
+
+# ---- 机构学生池 ----
+
+def create_org_student(org_id: int, name: str, phone: str = "") -> int | None:
+    name = (name or "").strip()
+    if not name:
+        return None
+    with _db() as c:
+        cur = c.execute("INSERT INTO org_students(org_id, name, phone, created_at) VALUES(?,?,?,?)",
+                        (org_id, name, (phone or "").strip(), _now()))
+        return cur.lastrowid
+
+
+def list_org_students(org_id: int) -> list[dict]:
+    with _db() as c:
+        return [dict(r) for r in c.execute(
+            "SELECT * FROM org_students WHERE org_id=? ORDER BY id", (org_id,))]
+
+
+def get_org_student(org_id: int, org_student_id: int) -> dict | None:
+    """校验学生属于机构，跨机构取不到。"""
+    with _db() as c:
+        row = c.execute("SELECT * FROM org_students WHERE id=? AND org_id=?",
+                        (org_student_id, org_id)).fetchone()
+        return dict(row) if row else None
+
+
+# ---- 学生入班 ----
+
+def add_student_to_class(class_id: int, org_student_id: int) -> bool:
+    """学生入班。校验学生属于该班级所属机构；已入班返回 False。"""
+    with _db() as c:
+        cls = c.execute("SELECT org_id FROM classes WHERE id=?", (class_id,)).fetchone()
+        if not cls:
+            return False
+        stu = c.execute("SELECT org_id FROM org_students WHERE id=?",
+                        (org_student_id,)).fetchone()
+        if not stu or stu["org_id"] != cls["org_id"]:
+            return False
+        try:
+            c.execute("INSERT INTO class_students(class_id, org_student_id, created_at) VALUES(?,?,?)",
+                      (class_id, org_student_id, _now()))
+            return True
+        except sqlite3.IntegrityError:
+            return False
+
+
+def remove_student_from_class(class_id: int, org_student_id: int) -> bool:
+    with _db() as c:
+        cur = c.execute("DELETE FROM class_students WHERE class_id=? AND org_student_id=?",
+                        (class_id, org_student_id))
+        return cur.rowcount > 0
+
+
+def list_class_students(class_id: int) -> list[dict]:
+    with _db() as c:
+        return [dict(r) for r in c.execute(
+            "SELECT s.id AS org_student_id, s.name, s.phone, s.created_at, cs.created_at AS joined_at "
+            "FROM class_students cs JOIN org_students s ON s.id=cs.org_student_id "
+            "WHERE cs.class_id=? ORDER BY cs.id", (class_id,))]
+
+
+# ---- 机构录入（错题 / 成绩）----
+
+def add_org_mistake(org_id: int, class_id: int, org_student_id: int, subject: str,
+                    fields: dict) -> int | None:
+    """给机构学生录一条错题。校验学生属于该机构且已入该班。"""
+    with _db() as c:
+        stu = c.execute("SELECT id FROM org_students WHERE id=? AND org_id=?",
+                        (org_student_id, org_id)).fetchone()
+        if not stu:
+            return None
+        in_class = c.execute("SELECT 1 FROM class_students WHERE class_id=? AND org_student_id=?",
+                             (class_id, org_student_id)).fetchone()
+        if not in_class:
+            return None
+        cur = c.execute(
+            "INSERT INTO org_mistakes(org_id, class_id, org_student_id, subject, question_no, "
+            "question_text, student_answer, error_type, knowledge_point, correct_answer, "
+            "solution, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (org_id, class_id, org_student_id, subject, fields.get("question_no"),
+             fields.get("question_text"), fields.get("student_answer"),
+             fields.get("error_type"), fields.get("knowledge_point"),
+             fields.get("correct_answer"), fields.get("solution"), _now()))
+        return cur.lastrowid
+
+
+def add_org_score(org_id: int, class_id: int, org_student_id: int, subject: str,
+                  score: float, full_score: float) -> int | None:
+    """给机构学生录一科成绩。校验学生属于该机构且已入该班。"""
+    with _db() as c:
+        stu = c.execute("SELECT id FROM org_students WHERE id=? AND org_id=?",
+                        (org_student_id, org_id)).fetchone()
+        if not stu:
+            return None
+        in_class = c.execute("SELECT 1 FROM class_students WHERE class_id=? AND org_student_id=?",
+                             (class_id, org_student_id)).fetchone()
+        if not in_class:
+            return None
+        rate = round(score / full_score * 100, 2) if full_score else 0.0
+        cur = c.execute(
+            "INSERT INTO org_scores(org_id, class_id, org_student_id, subject, score, "
+            "full_score, score_rate, created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (org_id, class_id, org_student_id, subject, score, full_score, rate, _now()))
+        return cur.lastrowid
+
+
+# ---- 班级看板 ----
+
+def get_class_dashboard(class_id: int) -> dict:
+    """班级看板：学生数 + 错因分布 + 薄弱点 TOP10 + 科目成绩分布。"""
+    with _db() as c:
+        student_count = c.execute(
+            "SELECT COUNT(*) FROM class_students WHERE class_id=?", (class_id,)).fetchone()[0]
+        error_rows = c.execute(
+            "SELECT error_type, COUNT(*) AS cnt FROM org_mistakes WHERE class_id=? "
+            "GROUP BY error_type ORDER BY cnt DESC", (class_id,)).fetchall()
+        weak_rows = c.execute(
+            "SELECT knowledge_point, COUNT(*) AS cnt FROM org_mistakes "
+            "WHERE class_id=? AND knowledge_point IS NOT NULL AND knowledge_point!='' "
+            "GROUP BY knowledge_point ORDER BY cnt DESC LIMIT 10", (class_id,)).fetchall()
+        score_rows = c.execute(
+            "SELECT subject, COUNT(*) AS cnt, ROUND(AVG(score),1) AS avg_score, "
+            "ROUND(AVG(score_rate),1) AS avg_rate FROM org_scores WHERE class_id=? "
+            "GROUP BY subject ORDER BY subject", (class_id,)).fetchall()
+    return {
+        "class_id": class_id,
+        "student_count": student_count,
+        "error_type_dist": [
+            {"error_type": r["error_type"] or "未分类", "count": r["cnt"]} for r in error_rows],
+        "weak_points": [
+            {"knowledge_point": r["knowledge_point"], "count": r["cnt"]} for r in weak_rows],
+        "score_dist": [
+            {"subject": r["subject"], "count": r["cnt"], "avg_score": r["avg_score"],
+             "avg_rate": r["avg_rate"]} for r in score_rows],
+    }
+
+
 if __name__ == "__main__":
     init_db()
     print("数据库初始化完成：", config.DB_PATH)
-    print("表：users / sessions / sms_codes / exams / scores / mistakes / user_settings")
+    print("C 端表：users / sessions / sms_codes / exams / scores / mistakes / user_settings / students")
+    print("ToB 表：orgs / org_members / classes / org_students / class_students / org_mistakes / org_scores")

@@ -51,6 +51,7 @@ python seed_demo.py --phone 138XXXXXXXX
 python verify_users.py          # 本地 88 项（临时库 + 真实 HTTP），一条命令退出码 0/1
 python verify_judge_rules.py    # 错因验收三层（空白短路/计算题短路/evidence·confidence）20 项
 python eval_judge.py            # 错因判题标注集评测（一致率 + 混淆矩阵，读 eval_dataset.jsonl）
+python eval_regression.py       # 双跑 diff 清单 + 带版本回归日志（eval_runs/，改提示词/换模型后跑）
 ```
 
 线上冒烟 `python3 deploy/smoke_online.py`（24 项检查）。详细验收口径与设计见 [docs/开发协作与踩坑.md](docs/开发协作与踩坑.md)。
@@ -69,6 +70,7 @@ migrate_legacy.py      老数据（user_id=0）认领到某账号
 verify_users.py        本地硬验收 88 项
 verify_judge_rules.py  错因验收三层规则兜底验收（20 项，不调模型）
 eval_judge.py          错因判题标注集评测（一致率 + 混淆矩阵）
+eval_regression.py     双跑 diff 清单 + 带版本回归日志（eval_runs/，双跑翻转分桶 + 版本指纹）
 eval_dataset.jsonl     错因判题标注集（每行一题，跑本地短路）
 static/                前端页面（Chart.js 曲线 + 部署开关适配）
 deploy/                云端部署产物（install.sh / systemd / nginx / .env 模板 / 线上冒烟）
