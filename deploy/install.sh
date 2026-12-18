@@ -25,7 +25,10 @@ chown -R "$OWNER":"$OWNER" "$APP/venv"
 
 echo "=== [3/6] .env（首次生成，已存在则保留）==="
 if [ ! -f "$APP/.env" ]; then
-  cp "$APP/deploy/env.example" "$APP/.env"
+  sed -e "s|<部署目录>|$APP|g" \
+      -e "s|<数据文件名>|scores.db|g" \
+      -e "s|<上传目录名>|uploads|g" \
+      "$APP/deploy/env.example" > "$APP/.env"
   echo "  已生成 .env；短信和视觉 API 密钥需按模板填写后重启服务"
 else
   echo "  .env 已存在，保留原配置"
@@ -34,7 +37,7 @@ chown "$OWNER":"$OWNER" "$APP/.env"
 chmod 600 "$APP/.env"
 
 echo "=== [4/6] systemd ==="
-cp "$APP/deploy/$SERVICE.service" "/etc/systemd/system/$SERVICE.service"
+sed "s|<用户>|$OWNER|g; s|<部署目录>|$APP|g" "$APP/deploy/$SERVICE.service" > "/etc/systemd/system/$SERVICE.service"
 systemctl daemon-reload
 systemctl enable "$SERVICE" >/dev/null
 

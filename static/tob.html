@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>WorkBuddy · 机构工作台</title>
+<title>启程 · 机构工作台</title>
 <script src="/static/chart.umd.min.js"></script>
 <style>
   :root {
@@ -92,11 +92,28 @@
   .section-title { font-size: 14px; font-weight: 700; margin: 16px 0 8px; color: var(--text); }
   .tip { background: #fffbeb; border: 1px solid #fde68a; color: #92400e; padding: 10px 14px;
          border-radius: 8px; font-size: 13px; margin-bottom: 16px; }
+
+  /* 拍照上传区 */
+  .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .hint { color: var(--muted); font-size: 12px; }
+  .drop { border: 2px dashed #cbd5e1; border-radius: 10px; padding: 18px 14px; text-align: center;
+          cursor: pointer; color: var(--muted); font-size: 13px; background: #fafbfc; margin: 6px 0; }
+  .drop:hover { border-color: var(--primary); background: #f0f6ff; }
+  .drop b { color: var(--text); }
+  .drop-status { margin: 6px 0; font-size: 13px; padding: 8px 10px; border-radius: 8px; }
+  .drop-status.loading { background: #e0f2fe; color: #0369a1; }
+  .drop-status.ok { background: #dcfce7; color: #166534; }
+  .drop-status.err { background: #fee2e2; color: #991b1b; }
+  .need-fill { border-color: #f59e0b !important; background: #fffbeb !important; }
+  .thumb-box img { max-width: 220px; border-radius: 8px; border: 1px solid var(--line); }
+  .tob-mk-table textarea, .tob-mk-table input { width: 100%; border: 1px solid var(--line);
+      border-radius: 6px; padding: 6px 8px; font-size: 12px; font-family: inherit; }
+  .tob-mk-table td { vertical-align: top; }
 </style>
 </head>
 <body>
 <header class="topbar">
-  <div class="brand">WorkBuddy<span class="badge">机构版</span></div>
+  <div class="brand">启程<span class="badge">机构版</span></div>
   <div class="top-right">
     <a href="/" class="link">家长端</a>
     <span id="user-name" class="muted" style="color:#d1d5db;"></span>
@@ -192,29 +209,66 @@
       </div>
 
       <div class="card">
-        <h3>录入错题</h3>
-        <label>学生</label><select id="mk-student"></select>
-        <div class="form-row">
-          <div><label>科目</label><input id="mk-subject" placeholder="如 数学"></div>
-          <div><label>错因</label>
-            <select id="mk-error">
-              <option>计算错误</option><option>概念不清</option><option>审题失误</option><option>空白</option>
-            </select>
+        <h3>录入成绩（拍照）</h3>
+        <label>学生</label><select id="sc-student"></select>
+        <div class="drop" id="tob-score-drop">点击或拖入<b>成绩表</b>照片<br>
+          <span class="hint">拍成绩/排名表，自动识别科目、分数、满分</span>
+        </div>
+        <input type="file" id="tob-score-file" accept="image/*" class="hidden">
+        <div id="tob-score-msg" class="drop-status hidden"></div>
+        <div id="tob-score-result" class="hidden">
+          <table id="tob-score-table">
+            <thead><tr><th>科目</th><th>分数</th><th>满分</th></tr></thead>
+            <tbody></tbody>
+          </table>
+          <div class="row" style="margin-top:10px;">
+            <button class="btn primary" id="tob-score-save">确认入库</button>
+            <button class="btn" id="tob-score-cancel">放弃</button>
           </div>
         </div>
-        <label>题目</label><input id="mk-question" placeholder="题目原文">
-        <label>学生答案（可选）</label><input id="mk-answer" placeholder="学生写的答案">
-        <label>知识点（可选）</label><input id="mk-point" placeholder="如 分数运算">
-        <div style="margin-top:10px;"><button id="btn-add-mistake" class="btn primary">录入错题</button></div>
-
-        <h3 style="margin-top:20px;">录入成绩</h3>
-        <label>学生</label><select id="sc-student"></select>
-        <div class="form-row">
-          <div><label>科目</label><input id="sc-subject" placeholder="如 数学"></div>
-          <div><label>分数</label><input id="sc-score" type="number" placeholder="92"></div>
+        <hr style="margin:16px 0;border:none;border-top:1px dashed var(--border);">
+        <div class="hint" style="margin:0 0 8px;">或<b>批量导入</b>全班成绩表（Excel / CSV）</div>
+        <a id="tob-template-link" href="#" style="font-size:13px;">下载导入模板（CSV）</a>
+        <div class="drop" id="tob-import-drop" style="margin-top:8px;">点击或拖入 <b>.xlsx / .csv</b> 成绩表<br>
+          <span class="hint">格式：第一列「姓名」，其余列科目；可选第二行「满分」</span>
         </div>
-        <label>满分</label><input id="sc-full" type="number" value="100">
-        <div style="margin-top:10px;"><button id="btn-add-score" class="btn primary">录入成绩</button></div>
+        <input type="file" id="tob-import-file" accept=".xlsx,.xlsm,.csv" class="hidden">
+        <div id="tob-import-msg" class="drop-status hidden"></div>
+        <div id="tob-import-result" class="hidden">
+          <div id="tob-import-summary" class="hint" style="margin:8px 0;"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 录入错题（拍照两段式） -->
+    <div class="card" style="margin-top:14px;">
+      <h3>录入错题（拍照识别）</h3>
+      <div class="hint" style="margin:0 0 10px;">第一步拍<b>试卷</b>（识别题目），第二步拍<b>答题卡</b>（识别作答）。试卷和答题卡都要拍完整、方正清晰。</div>
+      <div class="form-row">
+        <div><label>学生</label><select id="mk-student"></select></div>
+        <div><label>科目</label><input id="mk-subject" placeholder="如 数学"></div>
+      </div>
+      <label>第一步：拍试卷</label>
+      <div class="drop" id="tob-paper-drop">点击或拖入<b>试卷</b>照片</div>
+      <input type="file" id="tob-paper-file" accept="image/*" class="hidden">
+      <div id="tob-paper-msg" class="drop-status hidden"></div>
+      <div id="tob-paper-summary" class="hint hidden"></div>
+      <label>第二步：拍答题卡</label>
+      <div class="drop" id="tob-sheet-drop">点击或拖入<b>答题卡</b>照片</div>
+      <input type="file" id="tob-sheet-file" accept="image/*" class="hidden">
+      <div id="tob-sheet-msg" class="drop-status hidden"></div>
+      <div id="tob-mistake-result" class="hidden">
+        <div class="hint" style="margin:8px 0;">勾选要入库的错题，逐条核对后入库（所属学生和科目取上方选择）</div>
+        <div style="overflow-x:auto;">
+        <table id="tob-mistake-table" class="tob-mk-table">
+          <thead><tr><th style="width:30px"><input type="checkbox" id="tob-mk-check-all" checked></th><th style="width:50px">题号</th><th>题目</th><th>学生答案</th><th>错因</th><th>知识点</th><th>正确答案</th><th>解题过程</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        </div>
+        <div class="row" style="margin-top:10px;">
+          <button class="btn primary" id="tob-mistake-save">确认入库</button>
+          <button class="btn" id="tob-mistake-cancel">放弃</button>
+        </div>
       </div>
     </div>
 
@@ -226,6 +280,6 @@
 </main>
 
 <div id="toast" class="toast hidden"></div>
-<script src="/static/tob.js"></script>
+<script src="/static/tob.js?v=20261215d"></script>
 </body>
 </html>

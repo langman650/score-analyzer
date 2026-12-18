@@ -1,4 +1,4 @@
-"""WorkBuddy · 成绩分析 服务。默认只绑 127.0.0.1，由 Nginx 反代对外。
+"""启程 · 成绩分析 服务。默认只绑 127.0.0.1，由 Nginx 反代对外。
 
 接口：
   元信息：
@@ -58,7 +58,7 @@ async def _lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="WorkBuddy · 成绩分析", lifespan=_lifespan)
+app = FastAPI(title="启程 · 成绩分析", lifespan=_lifespan)
 
 db.init_db()
 
@@ -1776,6 +1776,134 @@ def add_org_score_api(class_id: int, org_student_id: int, payload: dict, request
     if sid is None:
         _err(400, "录入失败（学生不属于本机构或未入该班）")
     return {"ok": True, "score_id": sid}
+
+
+# ---------------------------------------------------------------- 班级成绩批量导入（Excel/CSV）
+
+def _read_tabular(file: UploadFile):
+    """读 .xlsx/.csv 为二维字符串列表（去首尾空白）。不支持则返回 None。"""
+    filename = (file.filename or "").lower()
+    raw = file.file.read()
+    if filename.endswith(".csv"):
+        import csv as _csv
+        import io as _io
+        text = raw.decode("utf-8-sig", errors="replace")
+        return [list(r) for r in _csv.reader(_io.StringIO(text))]
+    if filename.endswith((".xlsx", ".xlsm")):
+        import io as _io
+        import openpyxl
+        wb = openpyxl.load_workbook(_io.BytesIO(raw), data_only=True)
+        ws = wb.active
+        return [["" if c is None else str(c).strip() for c in row]
+                for row in ws.iter_rows(values_only=True)]
+    return None
+
+
+def _parse_score_table(rows: list) -> dict:
+    """横向成绩表 -> {subjects, full_scores, students}。第一列姓名，其余列科目。"""
+    rows = [r for r in rows if any(str(c).strip() for c in r)]
+    if not rows:
+        raise ValueError("表格为空")
+    header = [str(c).strip() for c in rows[0]]
+    if not header or header[0] not in ("姓名", "学生", "学生姓名", "学员", "名字", "name"):
+        raise ValueError("第一列必须是「姓名」")
+    subjects = [h for h in header[1:] if h]
+    if not subjects:
+        raise ValueError("没有科目列（表头至少要有姓名 + 一个科目）")
+    full_scores = {s: 100.0 for s in subjects}
+    data_start = 1
+    # 满分行：第二行第一列为「满分/总分」时解析各科满分
+    if len(rows) > 1 and str(rows[1][0]).strip() in ("满分", "总分", "满分值", "full"):
+        data_start = 2
+        for i, s in enumerate(subjects):
+            cell = str(rows[1][i + 1]).strip() if i + 1 < len(rows[1]) else ""
+            try:
+                v = float(cell)
+                if v > 0:
+                    full_scores[s] = v
+            except (TypeError, ValueError):
+                pass
+    students = []
+    for r in rows[data_start:]:
+        name = str(r[0]).strip() if r else ""
+        if not name or name in ("合计", "总计", "平均分", "平均", "name"):
+            continue
+        scores = {}
+        for i, s in enumerate(subjects):
+            cell = str(r[i + 1]).strip() if i + 1 < len(r) else ""
+            if cell in ("", "-", "/", "—", "缺", "缺考", "无"):
+                continue
+            try:
+                scores[s] = float(cell)
+            except (TypeError, ValueError):
+                continue
+        if scores:
+            students.append({"name": name, "scores": scores})
+    return {"subjects": subjects, "full_scores": full_scores, "students": students}
+
+
+@app.post("/api/classes/{class_id}/import-scores")
+def import_class_scores_api(class_id: int, request: Request, file: UploadFile = File(...)):
+    """批量导入班级成绩表（.xlsx/.csv，横向：姓名+各科，可选满分行）。"""
+    user = _bearer(request)
+    cls, _ = _require_class_member(user, class_id)
+    rows = _read_tabular(file)
+    if rows is None:
+        _err(400, "只支持 .csv / .xlsx 文件")
+    try:
+        parsed = _parse_score_table(rows)
+    except ValueError as e:
+        _err(400, str(e))
+    if not parsed["students"]:
+        _err(400, "没有可导入的数据行（请确认有姓名和成绩）")
+    class_students = db.list_class_students(class_id)
+    name_to_sid = {s["name"].strip(): s["org_student_id"] for s in class_students}
+    imported = 0
+    matched = 0
+    skipped = []
+    bad = 0
+    for stu in parsed["students"]:
+        sid = name_to_sid.get(stu["name"])
+        if sid is None:
+            skipped.append(stu["name"])
+            continue
+        matched += 1
+        for subject, score in stu["scores"].items():
+            full = parsed["full_scores"].get(subject, 100.0)
+            if score < 0 or score > full:
+                bad += 1
+                continue
+            db.upsert_org_score(cls["org_id"], class_id, sid, subject, score, full)
+            imported += 1
+    return {
+        "ok": True,
+        "imported": imported,
+        "matched_students": matched,
+        "skipped_students": skipped,
+        "bad_cells": bad,
+        "subjects": parsed["subjects"],
+    }
+
+
+@app.get("/api/classes/{class_id}/scores-template")
+def scores_template_api(class_id: int, request: Request):
+    """下载班级成绩导入模板（CSV：姓名 + 示例科目 + 满分行 + 班级学生名单）。"""
+    user = _bearer(request)
+    _require_class_member(user, class_id)
+    students = db.list_class_students(class_id)
+    import csv as _csv
+    import io as _io
+    buf = _io.StringIO()
+    w = _csv.writer(buf)
+    w.writerow(["姓名", "数学", "语文", "英语"])
+    w.writerow(["满分", 100, 100, 100])
+    for s in students:
+        w.writerow([s["name"], "", "", ""])
+    return Response(
+        content="\ufeff" + buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": "attachment; filename=scores_template.csv"},
+    )
 
 
 @app.get("/tob")

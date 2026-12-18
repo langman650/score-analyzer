@@ -1244,6 +1244,33 @@ def add_org_score(org_id: int, class_id: int, org_student_id: int, subject: str,
         return cur.lastrowid
 
 
+def upsert_org_score(org_id: int, class_id: int, org_student_id: int, subject: str,
+                     score: float, full_score: float) -> int | None:
+    """给机构学生录一科成绩；同班级同学生同科目已存在则覆盖（批量导入去重用）。"""
+    with _db() as c:
+        stu = c.execute("SELECT id FROM org_students WHERE id=? AND org_id=?",
+                        (org_student_id, org_id)).fetchone()
+        if not stu:
+            return None
+        in_class = c.execute("SELECT 1 FROM class_students WHERE class_id=? AND org_student_id=?",
+                             (class_id, org_student_id)).fetchone()
+        if not in_class:
+            return None
+        rate = round(score / full_score * 100, 2) if full_score else 0.0
+        row = c.execute(
+            "SELECT id FROM org_scores WHERE class_id=? AND org_student_id=? AND subject=?",
+            (class_id, org_student_id, subject)).fetchone()
+        if row:
+            c.execute("UPDATE org_scores SET score=?, full_score=?, score_rate=?, created_at=? "
+                      "WHERE id=?", (score, full_score, rate, _now(), row["id"]))
+            return row["id"]
+        cur = c.execute(
+            "INSERT INTO org_scores(org_id, class_id, org_student_id, subject, score, "
+            "full_score, score_rate, created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (org_id, class_id, org_student_id, subject, score, full_score, rate, _now()))
+        return cur.lastrowid
+
+
 # ---- 班级看板 ----
 
 def get_class_dashboard(class_id: int) -> dict:
